@@ -180,13 +180,14 @@ use icu::datetime::fieldbag::field::{
 use icu::datetime::fieldsets::builder::{DateFields, FieldSetBuilder, ZoneStyle};
 use icu::datetime::fieldsets::enums::{CompositeDateTimeFieldSet, CompositeFieldSet};
 use icu::datetime::input::{DateTime, Time};
-use icu::datetime::options::{Length, TimePrecision};
+use icu::datetime::options::{Length, TimePrecision, YearStyle};
 use icu::datetime::provider::Baked;
 use icu::datetime::provider::fields::components::Bag;
+use icu::datetime::provider::names::DatetimeNamesWeekdayV1;
 use icu::datetime::provider::pattern::GenericPatternItem;
 use icu::datetime::provider::range_patterns::DatetimePatternsRangeGlueV1;
 use icu::datetime::provider::semantic_skeletons::marker_attrs::{
-    GlueType, PatternLength, pattern_marker_attr_for_glue,
+    self, GlueType, PatternLength, pattern_marker_attr_for_glue,
 };
 use icu::datetime::provider::semantic_skeletons::{DatetimePatternsGlueV1, GluePattern};
 use icu::datetime::range::DateRangeFormatter;
@@ -194,6 +195,7 @@ use icu::datetime::{
     DateTimeFormatter, DateTimeFormatterPreferences, FormattedDateTime, NoCalendarFormatter,
 };
 use icu::locale::extensions::unicode::Value;
+use icu::locale::fallback::LocaleFallbacker;
 use icu::locale::preferences::extensions::unicode::keywords::{
     CalendarAlgorithm, HourCycle as IcuHourCycle, NumberingSystem,
 };
@@ -201,8 +203,9 @@ use icu_provider::prelude::{
     DataIdentifierBorrowed, DataLocale, DataMarkerAttributes, DataMarkerExt, DataProvider,
     DataRequest,
 };
-use std::fmt::Write as _;
 use writeable::{Part, PartsWrite, Writeable};
+
+include!("short_year_data.rs");
 
 /// Range part annotations matching `icu::datetime::parts::{RANGE_START, RANGE_END}`.
 const RANGE_START_PART: Part = Part {
@@ -307,6 +310,13 @@ pub struct DateTimeFormatResolution {
     /// `resolvedOptions().hour12` derived from `hour_cycle` (`h11`/`h12` map
     /// to `true`, `h23`/`h24` to `false`).
     pub hour12: Option<bool>,
+    /// The ICU4X data locale derived from the resolved preferences; the
+    /// weekday-width rewrite loads baked name data at this locale.
+    data_locale: DataLocale,
+    /// The input locale used to resolve CLDR short-year width
+    /// (`SHORT_YEAR_FOUR_DIGIT`) and the CLDR decimal separator for
+    /// `fractionalSecondDigits` (`number_separators_for_data_locale`).
+    locale_preference_locale: DataLocale,
 }
 
 /// One `formatRangeToParts` entry: ECMA-402 `{ type, value, source }`.
@@ -430,7 +440,7 @@ impl DateTimeFormat {
             prefs,
             data_locale,
         } = resolve_datetime_format(requested_locales, locale_matcher, options)?;
-        let (builder, style_mode) = resolve_builder(&resolution.options)?;
+        let (builder, style_mode) = resolve_builder(&resolution.options, &resolution.calendar)?;
         let zone_requested = !is_identity_time_zone(&resolution.options);
         let date_fields = builder.date_fields;
 
@@ -527,30 +537,38 @@ impl DateTimeFormat {
         &self,
         parts: &DateTimeParts,
     ) -> Result<Vec<FormatToPartsEntry>, IntlError> {
-        let entries = match self {
+        let (entries, displayed_day) = match self {
             Self::Composite(formatter, _) => {
                 let datetime = DateTime {
                     date: date_from_parts(parts)?,
                     time: time_from_parts(parts)?,
                 };
-                collect_parts(|collector| formatter.format(&datetime).write_to_parts(collector))?
+                let entries = collect_parts(|collector| {
+                    formatter.format(&datetime).write_to_parts(collector)
+                })?;
+                (entries, parts.clone())
             }
             Self::TimeOnly(formatter, _) => {
                 date_from_parts(parts)?;
                 let time = time_from_parts(parts)?;
-                collect_parts(|collector| formatter.format(&time).write_to_parts(collector))?
+                let entries =
+                    collect_parts(|collector| formatter.format(&time).write_to_parts(collector))?;
+                (entries, parts.clone())
             }
             Self::Zoned(formatter, _, resolved) => {
                 let zoned = zoned_from_parts(&resolved.zone, parts)?;
-                collect_parts(|collector| formatter.format(&zoned).write_to_parts(collector))?
+                let entries =
+                    collect_parts(|collector| formatter.format(&zoned).write_to_parts(collector))?;
+                (entries, CivilStamp::from_zoned(&zoned).to_parts())
             }
             Self::Composed(formatter, _, resolved_zone) => {
                 let input = composed_input_from_parts(resolved_zone.as_ref(), parts)?;
                 let value = formatter.build_value(&input.local, input.zoned.as_ref())?;
-                collect_parts(|collector| value.write_to_parts(collector))?
+                let entries = collect_parts(|collector| value.write_to_parts(collector))?;
+                (entries, input.stamp.to_parts())
             }
         };
-        Ok(maybe_drop_hour_dayperiod(self.options(), entries))
+        self.postprocess_parts(&displayed_day, entries)
     }
 
     /// `formatToParts` over an epoch-millisecond input (see `format_millis`).
@@ -558,22 +576,56 @@ impl DateTimeFormat {
         &self,
         milliseconds: f64,
     ) -> Result<Vec<FormatToPartsEntry>, IntlError> {
-        let entries = match self {
+        let (entries, displayed_day) = match self {
             Self::Zoned(formatter, _, resolved) => {
                 let zoned = zoned_from_millis(&resolved.zone, milliseconds)?;
-                collect_parts(|collector| formatter.format(&zoned).write_to_parts(collector))?
+                let entries =
+                    collect_parts(|collector| formatter.format(&zoned).write_to_parts(collector))?;
+                (entries, CivilStamp::from_zoned(&zoned).to_parts())
             }
             Self::Composed(formatter, _, resolved_zone) => {
                 let input = composed_input_from_millis(resolved_zone.as_ref(), milliseconds)?;
                 let value = formatter.build_value(&input.local, input.zoned.as_ref())?;
-                collect_parts(|collector| value.write_to_parts(collector))?
+                let entries = collect_parts(|collector| value.write_to_parts(collector))?;
+                (entries, input.stamp.to_parts())
             }
             Self::Composite(..) | Self::TimeOnly(..) => {
                 let parts = epoch_millis_to_parts(time_clip(milliseconds)?);
-                self.format_to_parts(&parts)?
+                return self.format_to_parts(&parts);
             }
         };
-        Ok(maybe_drop_hour_dayperiod(self.options(), entries))
+        self.postprocess_parts(&displayed_day, entries)
+    }
+
+    /// Shared post-processing for single-date parts: hour/dayPeriod drop,
+    /// weekday width restoration, fractional-second decimal separator,
+    /// short-style year width and East-Asian `relatedYear` re-typing.
+    fn postprocess_parts(
+        &self,
+        displayed_day: &DateTimeParts,
+        entries: Vec<FormatToPartsEntry>,
+    ) -> Result<Vec<FormatToPartsEntry>, IntlError> {
+        let entries = maybe_drop_hour_dayperiod(self.options(), entries);
+        let entries = retype_weekday_width_parts(
+            self.options(),
+            &self.resolution().data_locale,
+            weekday_from_parts(displayed_day),
+            entries,
+        )?;
+        let entries = retype_fractional_second_decimal(
+            &self.resolution().locale_preference_locale,
+            self.resolved_numbering_system(),
+            entries,
+        );
+        let entries = retype_short_year_parts(
+            self.options(),
+            &self.resolution().locale_preference_locale,
+            self.resolved_calendar(),
+            self.resolved_numbering_system(),
+            entries,
+        );
+        let entries = retype_related_year_parts(self.resolved_calendar(), entries);
+        Ok(normalize_narrow_no_break_space_parts(entries))
     }
 
     /// The effective options echoed by ECMA-402 `resolvedOptions`.
@@ -780,6 +832,21 @@ impl CivilStamp {
             minute: zoned.minute() as u8,
             second: zoned.second() as u8,
             nanosecond: zoned.subsec_nanosecond() as u32,
+        }
+    }
+
+    /// The civil fields as `DateTimeParts` (UTC civil encoding of the local
+    /// displayed date, used for date-dependent post-processing such as the
+    /// weekday-width rewrite).
+    fn to_parts(self) -> DateTimeParts {
+        DateTimeParts {
+            year: self.year,
+            month: self.month,
+            day: self.day,
+            hour: self.hour,
+            minute: self.minute,
+            second: self.second,
+            nanosecond: self.nanosecond,
         }
     }
 
@@ -991,6 +1058,170 @@ fn collect_parts(
     Ok(collector.finish())
 }
 
+/// Re-sources the ECMA-402 range parts produced by ICU4X's greatest-difference
+/// patterns so that parts the selected CLDR range pattern emits only once carry
+/// `source: "shared"`.
+///
+/// ECMA-402 `PartitionDateTimeRangePattern` assigns `source` by region of the
+/// range pattern: a part of a repeated (differing) field is
+/// `startRange`/`endRange`, while a part emitted once for both endpoints is
+/// `shared`. CLDR builds the range pattern by splitting the skeleton's
+/// single-date pattern at the repeated field(s), so the pattern's *repeated*
+/// field types are exactly the field types occurring in **both** annotated runs
+/// of the parts ICU4X returns, and everything outside the repeated-field span is
+/// shared.
+///
+/// ICU4X's writers differ: `Symmetric` leaves the shared parts unannotated and
+/// wraps only the differing field in `RANGE_START`/`RANGE_END` (already
+/// correct), while `FullRange` wraps the whole start side (shared prefix +
+/// repeated field + separator literal) and the whole end side (repeated field +
+/// shared suffix), and its `Fallback` form appends the baked range glue between
+/// two fully formatted sides. This pass is idempotent over both: the
+/// repeated-field span is derived from the field types shared by the two runs,
+/// so shapes whose runs share every field type (`Symmetric` and `Fallback`) keep
+/// their field annotations untouched, and the separator literal — which no run
+/// carries as a field — keeps its existing `shared` source.
+///
+/// Node v26.13.1 measurements this reproduces:
+/// - `en-US` `{year,month:"short",day}` 2019-01-03..05:
+///   `shared:month:"Jan"|shared:literal:" "|startRange:day:"3"|<glue>|
+///   endRange:day:"5"|shared:literal:", "|shared:year:"2019"`;
+/// - the same options across months: month/day per-side, trailing
+///   `", "`+year shared;
+/// - `en-US` default numeric Y/M/D: all field types occur in both runs, so no
+///   field is re-sourced (`1/3/2019<glue>1/5/2019`);
+/// - `en` `{hour,minute}` 10:30..11:15: hour/minute per-side, trailing
+///   `" "`+`dayPeriod:AM` shared;
+/// - `de` `{year,month,day}` 2019-01-03..05: `startRange:day:"03"|shared` glue
+///   `" – "|endRange:day:"05"|shared:".01.2019"`.
+fn share_common_range_parts(entries: Vec<RangeFormatToPartsEntry>) -> Vec<RangeFormatToPartsEntry> {
+    let Some(start_first) = entries
+        .iter()
+        .position(|entry| entry.source == "startRange")
+    else {
+        return entries;
+    };
+    let Some(end_first) = entries.iter().position(|entry| entry.source == "endRange") else {
+        return entries;
+    };
+    // Only the clean one-start-run/one-end-run shape is handled. Anything else
+    // (for example the mixed date-plus-time range that prints shared date parts
+    // ahead of the time range) keeps ICU4X's own annotations.
+    if start_first != 0 || end_first == 0 {
+        return entries;
+    }
+    let Some(start_last) = entries[..end_first]
+        .iter()
+        .rposition(|entry| entry.source == "startRange")
+    else {
+        return entries;
+    };
+    // Between the two runs only the shared literal separator may sit.
+    if entries[start_last + 1..end_first]
+        .iter()
+        .any(|entry| entry.source != "shared" || entry.part_type != "literal")
+    {
+        return entries;
+    }
+    let end_last = entries
+        .iter()
+        .rposition(|entry| entry.source == "endRange")
+        .unwrap_or(end_first);
+    if entries[end_last + 1..]
+        .iter()
+        .any(|entry| entry.source != "shared")
+    {
+        return entries;
+    }
+
+    let start_types = field_types(&entries[..end_first]);
+    let end_types = field_types(&entries[end_first..=end_last]);
+    let is_repeated = |part_type: &str| {
+        start_types.iter().any(|kind| *kind == part_type)
+            && end_types.iter().any(|kind| *kind == part_type)
+    };
+
+    let mut entries = entries;
+    let start_repeated: Vec<usize> = (start_first..end_first)
+        .filter(|index| {
+            entries[*index].part_type != "literal" && is_repeated(entries[*index].part_type)
+        })
+        .collect();
+    if let (Some(first), Some(last)) = (start_repeated.first(), start_repeated.last()) {
+        for entry in &mut entries[start_first..*first] {
+            entry.source = "shared";
+        }
+        for entry in &mut entries[*last + 1..end_first] {
+            entry.source = "shared";
+        }
+    }
+    let end_repeated: Vec<usize> = (end_first..=end_last)
+        .filter(|index| {
+            entries[*index].part_type != "literal" && is_repeated(entries[*index].part_type)
+        })
+        .collect();
+    if let (Some(first), Some(last)) = (end_repeated.first(), end_repeated.last()) {
+        for entry in &mut entries[end_first..*first] {
+            entry.source = "shared";
+        }
+        for entry in &mut entries[*last + 1..=end_last] {
+            entry.source = "shared";
+        }
+    }
+    entries
+}
+
+/// The distinct non-literal part types of a part run.
+fn field_types(entries: &[RangeFormatToPartsEntry]) -> Vec<&'static str> {
+    let mut types = Vec::new();
+    for entry in entries {
+        if entry.part_type != "literal" && !types.contains(&entry.part_type) {
+            types.push(entry.part_type);
+        }
+    }
+    types
+}
+
+/// Joins the two endpoints of a time-only range with ICU4X's baked range glue.
+/// The per-endpoint parts come from the single-date formatter (which already
+/// applied `maybe_drop_hour_dayperiod`), so this only assigns the ECMA-402
+/// `source` values: `startRange` for the start side, `shared` for the glue
+/// literal, `endRange` for the end side.
+fn join_time_only_range(
+    start_parts: Vec<FormatToPartsEntry>,
+    end_parts: Vec<FormatToPartsEntry>,
+    range_glue: &GluePattern<'_>,
+) -> Vec<RangeFormatToPartsEntry> {
+    let mut out: Vec<RangeFormatToPartsEntry> = start_parts
+        .into_iter()
+        .map(|part| RangeFormatToPartsEntry {
+            part_type: part.part_type,
+            value: part.value,
+            source: "startRange",
+        })
+        .collect();
+    let glue: String = range_glue
+        .pattern
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            GenericPatternItem::Literal(ch) => Some(ch),
+            GenericPatternItem::Placeholder(_) => None,
+        })
+        .collect();
+    out.push(RangeFormatToPartsEntry {
+        part_type: "literal",
+        value: glue,
+        source: "shared",
+    });
+    out.extend(end_parts.into_iter().map(|part| RangeFormatToPartsEntry {
+        part_type: part.part_type,
+        value: part.value,
+        source: "endRange",
+    }));
+    out
+}
+
 fn collect_range_parts(
     write: impl FnOnce(&mut PartCollector) -> std::fmt::Result,
 ) -> Result<Vec<RangeFormatToPartsEntry>, IntlError> {
@@ -1090,6 +1321,46 @@ fn maybe_drop_hour_dayperiod(
     } else {
         parts
     }
+}
+
+/// Replaces U+202F NARROW NO-BREAK SPACE with U+0020 SPACE in formatted
+/// text, matching the engine compatibility behavior of Node v26.13.1 (V8
+/// `Replace202F`, https://crbug.com/1414292) and JavaScriptCore
+/// (`replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace`) for the ICU 72+
+/// change that moved the AM/PM separator to U+202F. The engine's
+/// `format`/`formatToParts`/`formatRange`/`formatRangeToParts` output therefore
+/// uses ASCII space before day periods (`"02:35:06 AM"`), matching the pinned
+/// test262 `DateTimeFormat/prototype/format/numbering-system.js` hanidec
+/// expectation `"〇二:三五:〇六 AM"`. U+2009 THIN SPACE is NOT normalized:
+/// Node v26.13.1 keeps it in range separators (`"02:03\u{2009}–\u{2009}02:13"`)
+/// and zh-Hant date-time joins.
+fn normalize_narrow_no_break_space(text: &str) -> String {
+    text.replace('\u{202f}', " ")
+}
+
+fn normalize_narrow_no_break_space_parts(
+    entries: Vec<FormatToPartsEntry>,
+) -> Vec<FormatToPartsEntry> {
+    entries
+        .into_iter()
+        .map(|entry| FormatToPartsEntry {
+            part_type: entry.part_type,
+            value: normalize_narrow_no_break_space(&entry.value),
+        })
+        .collect()
+}
+
+fn normalize_narrow_no_break_space_range_parts(
+    entries: Vec<RangeFormatToPartsEntry>,
+) -> Vec<RangeFormatToPartsEntry> {
+    entries
+        .into_iter()
+        .map(|entry| RangeFormatToPartsEntry {
+            part_type: entry.part_type,
+            value: normalize_narrow_no_break_space(&entry.value),
+            source: entry.source,
+        })
+        .collect()
 }
 
 fn maybe_drop_hour_dayperiod_range(
@@ -1222,14 +1493,22 @@ fn resolve_time_zone(requested: Option<&str>) -> Result<ResolvedTimeZone, IntlEr
     })
 }
 
+/// Whether the formatter displays a zone name: an explicit `timeZoneName`
+/// option, or a `timeStyle` whose CLDR time pattern carries a zone field
+/// (`full` => `zzzz` specific long, `long` => `z` specific short).
+fn displays_zone_name(options: &DateTimeFormatOptions) -> bool {
+    options.time_zone_name.is_some()
+        || matches!(options.time_style, Some(Style::Full | Style::Long))
+}
+
 /// Whether the requested zone is an identity conversion the formatter can
 /// perform without a zoned (jiff) input: no zone option, or the literal
-/// `"UTC"` with no `timeZoneName`. This keeps ECMA-262's full ±8.64e15 ms
+/// `"UTC"` with no displayed zone name. This keeps ECMA-262's full ±8.64e15 ms
 /// date range formattable (jiff's `Timestamp` only covers years ±9999), while
 /// `resolvedOptions().timeZone` still reports `"UTC"` from the zone-free
 /// path.
 fn is_identity_time_zone(options: &DateTimeFormatOptions) -> bool {
-    options.time_zone_name.is_none()
+    !displays_zone_name(options)
         && match options.time_zone.as_deref() {
             None => true,
             Some(name) => name.eq_ignore_ascii_case("UTC"),
@@ -1343,9 +1622,12 @@ fn effective_options(options: &DateTimeFormatOptions) -> DateTimeFormatOptions {
 /// options. Style mode (dateStyle/timeStyle) keeps its explicit style mapping;
 /// component mode goes through `DateTimeFieldBag`'s official best-fit
 /// conversion.
-fn resolve_builder(options: &DateTimeFormatOptions) -> Result<(FieldSetBuilder, bool), IntlError> {
+fn resolve_builder(
+    options: &DateTimeFormatOptions,
+    calendar: &str,
+) -> Result<(FieldSetBuilder, bool), IntlError> {
     if options.date_style.is_some() || options.time_style.is_some() {
-        let builder = style_builder(options)?;
+        let builder = style_builder(options, calendar)?;
         Ok((builder, true))
     } else {
         let builder = component_builder(options)?;
@@ -1434,6 +1716,7 @@ fn resolve_datetime_format(
         },
     };
     let data_locale = DatetimePatternsGlueV1::make_locale(prefs.locale_preferences);
+    let locale_preference_locale = DataLocale::from(data_locale_parsed.icu_locale());
 
     let hour_slot_present = effective.hour.is_some() || effective.time_style.is_some();
     let hour_cycle = if hour_slot_present {
@@ -1476,6 +1759,8 @@ fn resolve_datetime_format(
             numbering_system,
             hour_cycle,
             hour12,
+            data_locale: data_locale.clone(),
+            locale_preference_locale,
         },
         prefs: effective_prefs,
         data_locale,
@@ -1726,9 +2011,24 @@ fn component_builder(options: &DateTimeFormatOptions) -> Result<FieldSetBuilder,
     Ok(builder)
 }
 
-fn style_builder(options: &DateTimeFormatOptions) -> Result<FieldSetBuilder, IntlError> {
+fn style_builder(
+    options: &DateTimeFormatOptions,
+    calendar: &str,
+) -> Result<FieldSetBuilder, IntlError> {
     let mut builder = FieldSetBuilder::new();
     builder.zone_style = options.time_zone_name.map(zone_style_for);
+    // ECMA-402 `timeStyle: "full"` / `"long"` selects the CLDR time pattern
+    // that carries a zone field (`full` -> `zzzz` specific long, `long` -> `z`
+    // specific short); `medium`/`short` show no zone name. ICU4X's
+    // length-based `fieldsets::T` carries no zone field, so the style maps
+    // onto the matching explicit zone style here.
+    if builder.zone_style.is_none() {
+        builder.zone_style = match options.time_style {
+            Some(Style::Full) => Some(ZoneStyle::SpecificLong),
+            Some(Style::Long) => Some(ZoneStyle::SpecificShort),
+            _ => None,
+        };
+    }
     if options.date_style.is_none() && !has_explicit_date_components(options) {
         builder.length = Some(time_length(options));
         builder.time_precision = Some(time_precision(options)?);
@@ -1736,6 +2036,18 @@ fn style_builder(options: &DateTimeFormatOptions) -> Result<FieldSetBuilder, Int
     }
     builder.date_fields = Some(style_date_fields(options)?);
     builder.length = Some(date_length(options));
+    // ECMA-402 `dateStyle: "short"` uses CLDR's short-date pattern, whose year
+    // renders two digits for certain locales (`en-US` -> `5/1/86` for 1886)
+    // and never displays an era for the Gregorian calendar. ICU4X's default
+    // `YearStyle::Auto` selects the four-digit or era-bearing variants for
+    // ambiguous years (1000..1949, 2050+, <=999, BCE), so the Gregorian Short
+    // path requests `NoEra` (never render an era) and the host rewrites the
+    // year part to the CLDR two-digit/`y` width (`SHORT_YEAR_TWO_DIGIT` /
+    // `SHORT_YEAR_FOUR_DIGIT`, extracted from CLDR 49 `dateFormats.short`).
+    // Other calendars keep ICU4X's default variant selection.
+    if options.date_style == Some(Style::Short) && calendar == "gregory" {
+        builder.year_style = Some(YearStyle::NoEra);
+    }
     if options.hour.is_some() || options.minute.is_some() || options.second.is_some() {
         builder.time_precision = Some(time_precision(options)?);
     } else if options.time_style.is_some() {
@@ -2197,6 +2509,414 @@ impl std::fmt::Write for PartCollector {
     }
 }
 
+/// ECMA-402 requests each text field at its own width, but ICU4X 2.4's
+/// `FieldSetBuilder` carries a single `Length` per field set:
+/// `fieldbag_to_length` (`fieldbag/conversion.rs`) raises the whole set to
+/// `Length::Long` when *any* of `month`/`weekday`/`day_period` is `long`, and
+/// `fieldset_to_fieldbag` then renders the weekday at `Weekday::Long`. Node
+/// v26.13.1 keeps the weekday at the requested width
+/// (`de` `{weekday:"short",month:"long",day:"numeric"}` at 2022-12-24 prints
+/// `"Sa., 24. Dezember"`; a promoted weekday would print `"Samstag, ..."`).
+///
+/// This rewrites only the weekday text of a component-mode part list whose
+/// `weekday` option is `short`/`narrow` while another text field asks for
+/// `long` (the case ICU4X would promote). The requested name comes from the
+/// baked `DatetimeNamesWeekdayV1` data at the `Abbr` (`3`) / `Narrow` (`4`)
+/// marker attributes; the weekday is the ISO weekday of the input date, computed from
+/// the proleptic Gregorian fields the input already holds (weekdays do not
+/// depend on the calendar). `dateStyle`/`timeStyle` mode is untouched because
+/// those shapes take their widths from the style, not from the components.
+fn retype_weekday_width_parts(
+    options: &DateTimeFormatOptions,
+    data_locale: &DataLocale,
+    weekday: icu::calendar::types::Weekday,
+    entries: Vec<FormatToPartsEntry>,
+) -> Result<Vec<FormatToPartsEntry>, IntlError> {
+    let Some(attributes) = promoted_weekday_width_attributes(options) else {
+        return Ok(entries);
+    };
+    if !entries.iter().any(|entry| entry.part_type == "weekday") {
+        return Ok(entries);
+    }
+    let name = load_weekday_name(data_locale, attributes, weekday)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            if entry.part_type == "weekday" {
+                FormatToPartsEntry {
+                    part_type: entry.part_type,
+                    value: name.clone(),
+                }
+            } else {
+                entry
+            }
+        })
+        .collect())
+}
+
+/// Range counterpart of [`retype_weekday_width_parts`]: each side keeps the
+/// requested weekday width while the rest of the range pattern renders the
+/// promoted long weekday. The end side picks its own weekday name by part
+/// source (`endRange`); shared weekday parts (equal weekdays) use the start
+/// name.
+fn retype_weekday_width_range_parts(
+    options: &DateTimeFormatOptions,
+    data_locale: &DataLocale,
+    start_weekday: icu::calendar::types::Weekday,
+    end_weekday: icu::calendar::types::Weekday,
+    entries: Vec<RangeFormatToPartsEntry>,
+) -> Result<Vec<RangeFormatToPartsEntry>, IntlError> {
+    let Some(attributes) = promoted_weekday_width_attributes(options) else {
+        return Ok(entries);
+    };
+    if !entries.iter().any(|entry| entry.part_type == "weekday") {
+        return Ok(entries);
+    }
+    let start_name = load_weekday_name(data_locale, attributes, start_weekday)?;
+    let end_name = load_weekday_name(data_locale, attributes, end_weekday)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            if entry.part_type == "weekday" {
+                let name = if entry.source == "endRange" {
+                    &end_name
+                } else {
+                    &start_name
+                };
+                RangeFormatToPartsEntry {
+                    part_type: entry.part_type,
+                    value: name.clone(),
+                    source: entry.source,
+                }
+            } else {
+                entry
+            }
+        })
+        .collect())
+}
+
+/// The `DatetimeNamesWeekdayV1` marker attributes for a component-mode
+/// format whose requested `weekday` width (`short`/`narrow`) is promoted to
+/// `Length::Long` by ICU4X because another text field asks for `long`.
+/// Returns `None` when no rewrite applies (style mode, no promotion, or a
+/// width ICU4X does not promote).
+fn promoted_weekday_width_attributes(
+    options: &DateTimeFormatOptions,
+) -> Option<&'static DataMarkerAttributes> {
+    if options.date_style.is_some() || options.time_style.is_some() {
+        return None;
+    }
+    let requested = options.weekday?;
+    let promoted = matches!(options.month, Some(ComponentLength::Long))
+        || matches!(options.day_period, Some(ComponentLength::Long));
+    if !promoted {
+        return None;
+    }
+    match requested {
+        ComponentLength::Short => Some(marker_attrs::name_attr_for(
+            marker_attrs::Context::Format,
+            marker_attrs::Length::Abbr,
+        )),
+        ComponentLength::Narrow => Some(marker_attrs::name_attr_for(
+            marker_attrs::Context::Format,
+            marker_attrs::Length::Narrow,
+        )),
+        _ => None,
+    }
+}
+
+/// Loads one weekday name from the baked `DatetimeNamesWeekdayV1` data at
+/// `data_locale` for the given marker attributes (`3` abbreviated / `4`
+/// narrow, format context).
+fn load_weekday_name(
+    data_locale: &DataLocale,
+    attributes: &DataMarkerAttributes,
+    weekday: icu::calendar::types::Weekday,
+) -> Result<String, IntlError> {
+    let response = <Baked as DataProvider<DatetimeNamesWeekdayV1>>::load(
+        &Baked,
+        DataRequest {
+            id: DataIdentifierBorrowed::for_marker_attributes_and_locale(attributes, data_locale),
+            ..Default::default()
+        },
+    )
+    .map_err(|error| IntlError::DataUnavailable(error.to_string()))?;
+    let names = response.payload.get_static().ok_or_else(|| {
+        IntlError::DataUnavailable("weekday names are not statically baked".into())
+    })?;
+    let name = names.get(weekday).ok_or_else(|| {
+        IntlError::DataUnavailable("weekday name is missing from the baked data".into())
+    })?;
+    Ok(name.to_owned())
+}
+
+/// The ISO weekday of the input civil fields, computed from the proleptic
+/// Gregorian date (ECMA-262 `MakeDate`/`MakeDay`: 1970-01-01 was a Thursday).
+fn weekday_from_parts(parts: &DateTimeParts) -> icu::calendar::types::Weekday {
+    let days = days_from_civil(parts.year, parts.month, parts.day);
+    // 1970-01-01 (RataDie 719468) is a Thursday.
+    icu::calendar::types::Weekday::from_days_since_sunday((days + 4).rem_euclid(7) as isize)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+/// `days_from_civil`, exact for the full ECMA-262 Date range).
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Rewrites the `literal` entry immediately before a `fractionalSecond` part
+/// to the CLDR 49 decimal separator of the resolved `(locale, numbering
+/// system)` pair. ICU4X renders `DecimalSecond` through `DecimalFormatter`,
+/// whose symbols fall back to the locale's `latn` decimal separator whenever
+/// the requested numbering system has no compiled `DecimalSymbolsV1` entry
+/// (`en-US-u-nu-arab` renders `06.789` instead of `06٫789`), so the host
+/// restores the CLDR value (`number_separators_for_data_locale`, same table
+/// as `Intl.NumberFormat`).
+fn retype_fractional_second_decimal(
+    locale_preference_locale: &DataLocale,
+    numbering_system: &str,
+    entries: Vec<FormatToPartsEntry>,
+) -> Vec<FormatToPartsEntry> {
+    if !entries
+        .iter()
+        .any(|entry| entry.part_type == "fractionalSecond")
+    {
+        return entries;
+    }
+    let Some((decimal, _group)) = super::number::number_separators_for_data_locale(
+        locale_preference_locale,
+        numbering_system,
+    ) else {
+        return entries;
+    };
+    let mut entries = entries;
+    for index in 1..entries.len() {
+        if entries[index].part_type == "fractionalSecond"
+            && entries[index - 1].part_type == "literal"
+        {
+            entries[index - 1].value = decimal.to_owned();
+        }
+    }
+    entries
+}
+
+/// Whether CLDR 49's Gregorian `dateFormats.short` pattern for the locale
+/// resolved through ICU4X's locale fallback chain uses two-digit year tokens
+/// (`yy`) rather than four-digit (`y`). Both width classes are explicit tables
+/// so the first row found along the fallback chain decides (`en-GB` is an
+/// explicit four-digit row and stops before `en`'s `yy`).
+fn short_year_uses_two_digits(locale_preference_locale: &DataLocale) -> bool {
+    let fallbacker = LocaleFallbacker::new();
+    let mut iterator = fallbacker
+        .for_config(Default::default())
+        .fallback_for(*locale_preference_locale);
+    loop {
+        let current = *iterator.get();
+        let tag = current.to_string();
+        if SHORT_YEAR_TWO_DIGIT.binary_search(&tag.as_str()).is_ok() {
+            return true;
+        }
+        if SHORT_YEAR_FOUR_DIGIT.binary_search(&tag.as_str()).is_ok() {
+            return false;
+        }
+        if current.is_unknown() {
+            return false;
+        }
+        iterator.step();
+    }
+}
+
+/// Rewrites a rendered Gregorian short-year token to the CLDR two-digit width:
+/// decodes the digit glyphs (any of the 78 CLDR simple-digit tables), takes the
+/// era-year value modulo 100 and renders it as two zero-padded digits in the
+/// resolved numbering system's glyphs. Returns `None` when the value is not a
+/// plain digit run or already equals the two-digit token.
+fn short_two_digit_year(current: &str, numbering_system: &str) -> Option<String> {
+    let mut digits = current.chars();
+    let mut value: u32 = 0;
+    let mut any = false;
+    for ch in digits.by_ref() {
+        let digit = if ch.is_ascii_digit() {
+            ch.to_digit(10)? as u8
+        } else {
+            super::numbering_digits_data::digit_value(ch)?
+        };
+        any = true;
+        value = value.wrapping_mul(10).wrapping_add(u32::from(digit));
+    }
+    if !any {
+        return None;
+    }
+    let two_digit = value % 100;
+    let tens = char::from_digit(two_digit / 10, 10)?;
+    let ones = char::from_digit(two_digit % 10, 10)?;
+    let table = super::numbering_digits_data::digits_for(numbering_system);
+    let (mut glyph_tens, mut glyph_ones) = (tens, ones);
+    if let Some(table) = table {
+        glyph_tens = table[(two_digit / 10) as usize];
+        glyph_ones = table[(two_digit % 10) as usize];
+    }
+    let token: String = [glyph_tens, glyph_ones].into_iter().collect();
+    if token == current { None } else { Some(token) }
+}
+
+/// Rewrites the `year` part of a `dateStyle: "short"` Gregorian format to the
+/// CLDR 49 `dateFormats.short` year width: locales in
+/// [`SHORT_YEAR_TWO_DIGIT`] render the era year modulo 100 with two digits
+/// (`en-US` 1886 -> `5/1/86`), others keep the full year ICU4X rendered
+/// (`fr` -> `01/05/1886`). Only the Gregorian calendar's `short` date style is
+/// touched; component mode and other calendars keep ICU4X's output.
+fn retype_short_year_parts(
+    options: &DateTimeFormatOptions,
+    locale_preference_locale: &DataLocale,
+    calendar: &str,
+    numbering_system: &str,
+    entries: Vec<FormatToPartsEntry>,
+) -> Vec<FormatToPartsEntry> {
+    if options.date_style != Some(Style::Short)
+        || calendar != "gregory"
+        || !short_year_uses_two_digits(locale_preference_locale)
+    {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            if entry.part_type == "year"
+                && let Some(rewritten) = short_two_digit_year(&entry.value, numbering_system)
+            {
+                FormatToPartsEntry {
+                    part_type: entry.part_type,
+                    value: rewritten,
+                }
+            } else {
+                entry
+            }
+        })
+        .collect()
+}
+
+/// Range counterpart of [`retype_short_year_parts`]: rewrites each `year`
+/// part of a `dateStyle: "short"` Gregorian range.
+fn retype_short_year_range_parts(
+    options: &DateTimeFormatOptions,
+    locale_preference_locale: &DataLocale,
+    calendar: &str,
+    numbering_system: &str,
+    entries: Vec<RangeFormatToPartsEntry>,
+) -> Vec<RangeFormatToPartsEntry> {
+    if options.date_style != Some(Style::Short)
+        || calendar != "gregory"
+        || !short_year_uses_two_digits(locale_preference_locale)
+    {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            if entry.part_type == "year"
+                && let Some(rewritten) = short_two_digit_year(&entry.value, numbering_system)
+            {
+                RangeFormatToPartsEntry {
+                    part_type: entry.part_type,
+                    value: rewritten,
+                    source: entry.source,
+                }
+            } else {
+                entry
+            }
+        })
+        .collect()
+}
+
+/// Range counterpart of [`retype_fractional_second_decimal`].
+fn retype_fractional_second_decimal_range(
+    locale_preference_locale: &DataLocale,
+    numbering_system: &str,
+    entries: Vec<RangeFormatToPartsEntry>,
+) -> Vec<RangeFormatToPartsEntry> {
+    if !entries
+        .iter()
+        .any(|entry| entry.part_type == "fractionalSecond")
+    {
+        return entries;
+    }
+    let Some((decimal, _group)) = super::number::number_separators_for_data_locale(
+        locale_preference_locale,
+        numbering_system,
+    ) else {
+        return entries;
+    };
+    let mut entries = entries;
+    for index in 1..entries.len() {
+        if entries[index].part_type == "fractionalSecond"
+            && entries[index - 1].part_type == "literal"
+        {
+            entries[index - 1].value = decimal.to_owned();
+        }
+    }
+    entries
+}
+
+/// East-Asian lunisolar calendars (`chinese`, `dangi`) have no era year: ICU4X
+/// emits the related ISO year through `Year::RelatedIso`, already annotated
+/// `parts::RELATED_YEAR`. Some locales, however, select the related year
+/// through `Year::Calendar` (annotated `parts::YEAR`), which is the same
+/// numeric value as Node v26.13.1 prints as `relatedYear` (for example
+/// `zh-u-ca-chinese` 2000-01-01 => `relatedYear:1999`). Re-source those parts
+/// for the two calendars that provide no era year. Node v26.13.1 never emits
+/// a plain `year` part for them (`{year:"numeric"}` prints
+/// `relatedYear:1999|literal:"("|yearName:"ji-mao"|literal:")"`).
+fn retype_related_year_parts(
+    calendar: &str,
+    entries: Vec<FormatToPartsEntry>,
+) -> Vec<FormatToPartsEntry> {
+    if !matches!(calendar, "chinese" | "dangi") {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .map(|entry| FormatToPartsEntry {
+            part_type: if entry.part_type == "year" {
+                "relatedYear"
+            } else {
+                entry.part_type
+            },
+            value: entry.value,
+        })
+        .collect()
+}
+
+/// Range counterpart of [`retype_related_year_parts`]: the range formatter
+/// emits the same `year` part type for the two East-Asian lunisolar
+/// calendars, which ECMA-402 / test262 expect as `relatedYear` on both sides.
+fn retype_related_year_range_parts(
+    calendar: &str,
+    entries: Vec<RangeFormatToPartsEntry>,
+) -> Vec<RangeFormatToPartsEntry> {
+    if !matches!(calendar, "chinese" | "dangi") {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .map(|entry| RangeFormatToPartsEntry {
+            part_type: if entry.part_type == "year" {
+                "relatedYear"
+            } else {
+                entry.part_type
+            },
+            value: entry.value,
+            source: entry.source,
+        })
+        .collect()
+}
+
 /// Maps an ICU4X part onto the ECMA-402 `formatToParts` type vocabulary.
 fn part_type_for(part: Part) -> &'static str {
     match (part.category, part.value) {
@@ -2263,6 +2983,17 @@ enum DateRangeKind {
     /// Host-composed range over the same glue/formatters as `format`:
     /// calendar-period + time/zone, or date-only + `timeZoneName`.
     Composed(ComposedRange),
+    /// Host-composed time-only range. ICU4X 2.4's `DateRangeFormatter` writes
+    /// the start/end sides back to back for a time-only field set whose
+    /// greatest difference is a time field (the `FullRange` branch of
+    /// `range/write.rs` never writes the glue), which drops the ECMA-402
+    /// range separator. This shape formats each endpoint with the
+    /// single-date formatter and joins them with ICU4X's baked range glue
+    /// (`DatetimePatternsRangeGlueV1`; en = `"{0}<NNBSP>–<NNBSP>{1}"`).
+    TimeOnlyHost {
+        range_glue: &'static GluePattern<'static>,
+        zone: Option<jiff::tz::TimeZone>,
+    },
 }
 
 struct ComposedRange {
@@ -2288,7 +3019,7 @@ impl DateRange {
             prefs,
             data_locale,
         } = resolve_datetime_format(requested_locales, locale_matcher, options)?;
-        let (builder, _style_mode) = resolve_builder(&resolution.options)?;
+        let (builder, _style_mode) = resolve_builder(&resolution.options, &resolution.calendar)?;
         let granularity = range_granularity(&builder);
         let zone_requested = !is_identity_time_zone(&resolution.options);
         let resolved_zone = if zone_requested {
@@ -2296,6 +3027,36 @@ impl DateRange {
         } else {
             None
         };
+
+        // Time-only ranges without an hour field (`minute`/`second`/
+        // `fractionalSecondDigits` only) have no time range pattern to select in
+        // ICU4X 2.4 (`RangeFormatterCore::contains_difference` maps a
+        // second-granularity difference to the fallback form and its
+        // greatest-difference time patterns need an hour field), so the range
+        // writer would emit the two sides back to back. Format the endpoints
+        // with the single-date formatter and join them with ICU4X's baked range
+        // glue instead.
+        //
+        // Hour-bearing time-only sets keep ICU4X's own range formatter on
+        // purpose: `tests/range.rs` pins that it writes the separator and shares
+        // parts correctly (`"9:00 AM – 5:00 PM"`, `"7 – 8 AM"` with a single
+        // trailing `dayPeriod`), and Node v26.13.1 agrees
+        // (`{hour,minute}` 10:30..11:15 => `"10:30 – 11:15 AM"` with `" "` and
+        // `dayPeriod:"AM"` shared).
+        if builder.date_fields.is_none()
+            && builder.zone_style.is_none()
+            && should_drop_hour_dayperiod(&resolution.options)
+        {
+            let range_glue = load_range_glue_pattern(&data_locale)?;
+            return Ok(Self {
+                kind: DateRangeKind::TimeOnlyHost {
+                    range_glue,
+                    zone: resolved_zone.map(|resolved| resolved.zone),
+                },
+                single,
+                granularity,
+            });
+        }
 
         if uses_host_composition(&builder) {
             let formatters = build_composed_formatter(prefs, &data_locale, &builder)?;
@@ -2385,6 +3146,36 @@ impl DateRange {
                 milliseconds,
             )?
             .stamp),
+            DateRangeKind::TimeOnlyHost {
+                zone: Some(zone), ..
+            } => Ok(CivilStamp::from_zoned(&zoned_from_millis(
+                zone,
+                milliseconds,
+            )?)),
+            DateRangeKind::TimeOnlyHost { zone: None, .. } => Ok(CivilStamp::from_parts(
+                &epoch_millis_to_parts(time_clip(milliseconds)?),
+            )),
+        }
+    }
+
+    /// The local civil stamp for a `DateTimeParts` endpoint, in the same
+    /// zone conversion the range writer applies.
+    fn civil_stamp_for_parts(&self, parts: &DateTimeParts) -> Result<CivilStamp, IntlError> {
+        match &self.kind {
+            DateRangeKind::Local { zone: None, .. } => Ok(CivilStamp::from_parts(parts)),
+            DateRangeKind::Local {
+                zone: Some(zone), ..
+            } => Ok(CivilStamp::from_zoned(&zoned_from_parts(zone, parts)?)),
+            DateRangeKind::Zoned { zone, .. } => {
+                Ok(CivilStamp::from_zoned(&zoned_from_parts(zone, parts)?))
+            }
+            DateRangeKind::Composed(composed) => {
+                Ok(composed_input_from_parts(composed.resolved_zone.as_ref(), parts)?.stamp)
+            }
+            DateRangeKind::TimeOnlyHost {
+                zone: Some(zone), ..
+            } => Ok(CivilStamp::from_zoned(&zoned_from_parts(zone, parts)?)),
+            DateRangeKind::TimeOnlyHost { zone: None, .. } => Ok(CivilStamp::from_parts(parts)),
         }
     }
 
@@ -2393,6 +3184,47 @@ impl DateRange {
         let start = self.civil_stamp_for_millis(start)?;
         let end = self.civil_stamp_for_millis(end)?;
         Ok(start.equal_at(&end, self.granularity))
+    }
+
+    /// Shared post-processing of the range parts produced by any endpoint
+    /// path: hour/dayPeriod drop, `shared` re-sourcing, weekday width
+    /// restoration, fractional-second decimal separator and short-style year
+    /// width, and East-Asian `relatedYear` re-typing.
+    fn finish_range_parts(
+        &self,
+        start_stamp: CivilStamp,
+        end_stamp: CivilStamp,
+        entries: Vec<RangeFormatToPartsEntry>,
+    ) -> Result<Vec<RangeFormatToPartsEntry>, IntlError> {
+        let entries = maybe_drop_hour_dayperiod_range(self.single.options(), entries);
+        let entries = match self.kind {
+            DateRangeKind::Local { .. }
+            | DateRangeKind::Zoned { .. }
+            | DateRangeKind::TimeOnlyHost { .. } => share_common_range_parts(entries),
+            DateRangeKind::Composed(_) => entries,
+        };
+        let resolution = self.single.resolution();
+        let entries = retype_weekday_width_range_parts(
+            self.single.options(),
+            &resolution.data_locale,
+            weekday_from_parts(&start_stamp.to_parts()),
+            weekday_from_parts(&end_stamp.to_parts()),
+            entries,
+        )?;
+        let entries = retype_fractional_second_decimal_range(
+            &resolution.locale_preference_locale,
+            self.single.resolved_numbering_system(),
+            entries,
+        );
+        let entries = retype_short_year_range_parts(
+            self.single.options(),
+            &resolution.locale_preference_locale,
+            self.single.resolved_calendar(),
+            self.single.resolved_numbering_system(),
+            entries,
+        );
+        let entries = retype_related_year_range_parts(self.single.resolved_calendar(), entries);
+        Ok(normalize_narrow_no_break_space_range_parts(entries))
     }
 
     pub fn format(&self, start: &DateTimeParts, end: &DateTimeParts) -> Result<String, IntlError> {
@@ -2410,6 +3242,8 @@ impl DateRange {
         start: &DateTimeParts,
         end: &DateTimeParts,
     ) -> Result<Vec<RangeFormatToPartsEntry>, IntlError> {
+        let start_stamp = self.civil_stamp_for_parts(start)?;
+        let end_stamp = self.civil_stamp_for_parts(end)?;
         let entries = match &self.kind {
             DateRangeKind::Local {
                 formatter,
@@ -2445,11 +3279,13 @@ impl DateRange {
                 let end = composed_input_from_parts(composed.resolved_zone.as_ref(), end)?;
                 format_composed_range_parts(composed, start, end)?
             }
+            DateRangeKind::TimeOnlyHost { range_glue, .. } => {
+                let start_parts = self.single.format_to_parts(start)?;
+                let end_parts = self.single.format_to_parts(end)?;
+                join_time_only_range(start_parts, end_parts, range_glue)
+            }
         };
-        Ok(maybe_drop_hour_dayperiod_range(
-            self.single.options(),
-            entries,
-        ))
+        self.finish_range_parts(start_stamp, end_stamp, entries)
     }
 
     /// Formats an epoch-millisecond range with the same `TimeClip` and zone
@@ -2488,6 +3324,8 @@ impl DateRange {
                     .collect());
             }
         }
+        let start_stamp = self.civil_stamp_for_millis(start_milliseconds)?;
+        let end_stamp = self.civil_stamp_for_millis(end_milliseconds)?;
         let entries = match &self.kind {
             DateRangeKind::Local {
                 formatter,
@@ -2531,10 +3369,12 @@ impl DateRange {
                     composed_input_from_millis(composed.resolved_zone.as_ref(), end_milliseconds)?;
                 format_composed_range_parts(composed, start, end)?
             }
+            DateRangeKind::TimeOnlyHost { range_glue, .. } => {
+                let start_parts = self.single.format_to_parts_millis(start_milliseconds)?;
+                let end_parts = self.single.format_to_parts_millis(end_milliseconds)?;
+                join_time_only_range(start_parts, end_parts, range_glue)
+            }
         };
-        Ok(maybe_drop_hour_dayperiod_range(
-            self.single.options(),
-            entries,
-        ))
+        self.finish_range_parts(start_stamp, end_stamp, entries)
     }
 }

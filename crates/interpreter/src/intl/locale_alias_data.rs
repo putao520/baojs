@@ -360,3 +360,54 @@ pub(crate) fn lookup_hour_cycle_region_preference(region: &str) -> Option<&'stat
         .ok()
         .map(|index| HOUR_CYCLE_REGION_PREFERENCE[index].1)
 }
+
+/// CLDR 49.0.0 `cldr-core/supplemental/timeData.json` language-region → preferred
+/// hour cycle preference (ECMA-402 HourCyclesOfLocale steps 5-6: the
+/// `language-region` combination is consulted before the region-only table).
+///
+/// The table lists the 24 `language-region` keys of the CLDR release with a
+/// `_preferred` hour pattern: `_preferred = "h"` → `"h12"`, `_preferred = "H"`
+/// → `"h23"`. Keys are the ASCII-lowercase `language-region` pair (e.g.
+/// `"fr-ca"`), sorted ascending so the lookup can binary-search them.
+///
+/// Source: https://github.com/unicode-org/cldr-json/releases/tag/49.0.0
+/// `cldr-core/supplemental/timeData.json` `supplemental.timeData` (24
+/// language-region keys out of the 256 region-only / language-region keys).
+pub(crate) const HOUR_CYCLE_LANGUAGE_REGION_PREFERENCE: &[(&str, &str)] = &[
+    ("af-za", "h23"),
+    ("ar-001", "h12"),
+    ("ca-es", "h23"),
+    ("en-001", "h12"),
+    ("en-hk", "h12"),
+    ("en-il", "h23"),
+    ("en-my", "h12"),
+    ("es-br", "h23"),
+    ("es-es", "h23"),
+    ("es-gq", "h23"),
+    ("fr-ca", "h23"),
+    ("gl-es", "h23"),
+    ("gu-in", "h12"),
+    ("hi-in", "h12"),
+    ("it-ch", "h23"),
+    ("it-it", "h23"),
+    ("kn-in", "h12"),
+    ("ku-sy", "h23"),
+    ("ml-in", "h12"),
+    ("mr-in", "h12"),
+    ("pa-in", "h12"),
+    ("ta-in", "h12"),
+    ("te-in", "h12"),
+    ("zu-za", "h23"),
+];
+
+/// Exact lookup over [`HOUR_CYCLE_LANGUAGE_REGION_PREFERENCE`]
+/// (`language_region` must already be the ASCII-lowercase `language-region`
+/// pair; the table is sorted by that key). Returns `"h12"` or `"h23"`.
+pub(crate) fn lookup_hour_cycle_language_region_preference(
+    language_region: &str,
+) -> Option<&'static str> {
+    HOUR_CYCLE_LANGUAGE_REGION_PREFERENCE
+        .binary_search_by_key(&language_region, |&(key, _)| key)
+        .ok()
+        .map(|index| HOUR_CYCLE_LANGUAGE_REGION_PREFERENCE[index].1)
+}

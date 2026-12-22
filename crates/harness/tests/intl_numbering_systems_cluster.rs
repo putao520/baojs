@@ -186,9 +186,15 @@ console.log(new Intl.NumberFormat("en", {numberingSystem: "finance"}).resolvedOp
 console.log(new Intl.NumberFormat("en-u-nu-armn").resolvedOptions().numberingSystem);
 console.log(new Intl.NumberFormat("th-u-nu-taml").resolvedOptions().numberingSystem);
 console.log(new Intl.NumberFormat("en-u-nu-arab").resolvedOptions().numberingSystem);"#);
+    // Line 6 = `new Intl.NumberFormat("th-u-nu-taml").resolvedOptions().numberingSystem`.
+    // `taml` is not one of the 78 CLDR 49 simple-digit numeric systems (CLDR 49
+    // `numberingSystems.json` marks it algorithmic, `_rules: tamil`), so it cannot
+    // be an accepted candidate; the tag falls back to Thailand's default numbering
+    // system, which CLDR 49 `th/numbers.json` defines as `latn` (Node v26.13.1
+    // observes `th-u-nu-taml` -> `latn`).
     assert_eq!(
         lines,
-        vec!["all-ok", "latn", "latn", "latn", "latn", "thai", "arab"]
+        vec!["all-ok", "latn", "latn", "latn", "latn", "latn", "arab"]
     );
     assert_eq!(
         fails("new Intl.NumberFormat('en', {numberingSystem: 'ab'});"),
@@ -210,11 +216,20 @@ fn number_format_renders_digits_for_all_78_cldr_simple_digit_systems() {
                 .iter()
                 .map(|glyph| js_literal(&glyph.to_string()))
                 .collect();
+            // CLDR 49 `numbers.json` decimal/group separators for `en` + this
+            // numbering system: only `arab` and `arabext` use U+066C as the
+            // group separator; every other simple-digit system keeps the
+            // inherited `,` (Node v26.13.1 `format(1234)` agrees for all 78).
+            let group = match *system {
+                "arab" | "arabext" => "\u{66C}",
+                _ => ",",
+            };
             format!(
-                "[{}, [{}], {}]",
+                "[{}, [{}], {}, {}]",
                 js_literal(system),
                 expected.join(","),
-                pair_length
+                pair_length,
+                js_literal(group)
             )
         })
         .collect();
@@ -225,6 +240,7 @@ for (var t = 0; t < table.length; t++) {{
   var sys = table[t][0];
   var expected = table[t][1];
   var pairLength = table[t][2];
+  var group = table[t][3];
   var nf = new Intl.NumberFormat(undefined, {{numberingSystem: sys}});
   if (nf.resolvedOptions().numberingSystem !== sys) problems.push(sys + ":resolved");
   for (var d = 0; d <= 9; d++) {{
@@ -236,7 +252,7 @@ for (var t = 0; t < table.length; t++) {{
   if (multi !== expected[1] + expected[2] + expected[3]) problems.push(sys + ":123:" + multi);
   if (multi.length !== 3 * pairLength) problems.push(sys + ":123:len=" + multi.length);
   var grouped = nf.format(1234);
-  if (grouped !== expected[1] + "," + expected[2] + expected[3] + expected[4]) problems.push(sys + ":1234:" + grouped);
+  if (grouped !== expected[1] + group + expected[2] + expected[3] + expected[4]) problems.push(sys + ":1234:" + grouped);
 }}
 console.log(problems.length === 0 ? "all-78-ok" : problems.join("|"));"#,
         rows.join(",")
@@ -276,7 +292,7 @@ console.log(out.join("|"));"#);
     let mathbold_0 = "\u{1D7CE}";
     let ahom_range = "\u{11733}\u{2013}\u{11735}";
     let expected = format!(
-        "١٢٣٤٥٦٧|๑๒๓๔๕๖๗|１２３４５６７|1234567|{mathbold_123}|{mathbold_0}|١٢٣.٤٥|๐.๕|๑,๒๓๔,๕๖๗|一二三|१२३|๑๒๓|{ahom_123}|{gara_5}|２５%|$１２.５０|{ahom_range}"
+        "١٢٣٤٥٦٧|๑๒๓๔๕๖๗|１２３４５６７|1234567|{mathbold_123}|{mathbold_0}|١٢٣٫٤٥|๐.๕|๑,๒๓๔,๕๖๗|一二三|१२३|๑๒๓|{ahom_123}|{gara_5}|２５%|$１２.５０|{ahom_range}"
     );
     assert_eq!(lines, vec![expected]);
 }
@@ -325,7 +341,12 @@ for (var i = 0; i < algorithmic.length; i++) {
 out.push(new Intl.RelativeTimeFormat("en-u-nu-armn").resolvedOptions().numberingSystem);
 out.push(new Intl.RelativeTimeFormat("th-u-nu-taml").resolvedOptions().numberingSystem);
 console.log(out.join("|"));"#);
-    assert_eq!(lines, vec!["latn|latn|latn|latn|thai"]);
+    // Last entry = `new Intl.RelativeTimeFormat("th-u-nu-taml").resolvedOptions().numberingSystem`.
+    // CLDR 49 `numberingSystems.json` marks `taml` algorithmic (`_rules: tamil`),
+    // not one of the 78 simple-digit numeric systems, so it falls back to the
+    // locale default; CLDR 49 `th/numbers.json` sets `defaultNumberingSystem: latn`
+    // (Node v26.13.1 observes `th-u-nu-taml` -> `latn`).
+    assert_eq!(lines, vec!["latn|latn|latn|latn|latn"]);
 }
 
 #[test]
@@ -337,5 +358,43 @@ fn relative_time_format_rejects_syntactically_invalid_numbering_system_option() 
     assert_eq!(
         fails(r#"new Intl.RelativeTimeFormat("en", {numberingSystem: ""});"#),
         ErrorKind::Range
+    );
+}
+
+#[test]
+fn relative_time_format_uses_cluster_separators_for_numbering_systems() {
+    // test262 RelativeTimeFormat/prototype/format/en-us-numbering-systems.js:
+    // `format(value, unit).includes(new Intl.NumberFormat(locale).format(value))`
+    // for `en-US-u-nu-arab/deva/hanidec`. ICU4X's relative-time decimal
+    // formatter falls back to the locale `latn` separators (`١,٢٣٤`); the host
+    // rewrites `group`/`decimal` with the CLDR 49 `(locale, nu)` pair
+    // (`number_separator_data.rs`), so RelativeTimeFormat and NumberFormat
+    // agree. Node v26.13.1 oracles.
+    let lines = run(
+        r#"var locales = ["en-US-u-nu-arab", "en-US-u-nu-deva", "en-US-u-nu-hanidec"];
+var out = [];
+for (var i = 0; i < locales.length; i++) {
+  var locale = locales[i];
+  var formatted = new Intl.RelativeTimeFormat(locale, {style: "short"}).format(1234567890, "seconds");
+  var expected = new Intl.NumberFormat(locale).format(1234567890);
+  out.push(formatted.includes(expected));
+}
+var parts = new Intl.RelativeTimeFormat("en-US-u-nu-arab", {style: "short"}).formatToParts(1234567890, "seconds");
+var picked = [];
+for (var j = 0; j < parts.length; j++) {
+  if (parts[j].type === "group" || parts[j].type === "decimal" || parts[j].type === "integer") {
+    picked.push(parts[j].type + ":" + parts[j].value);
+  }
+}
+console.log(out.join("|"));
+console.log(picked.join("|"));
+"#,
+    );
+    assert_eq!(
+        lines,
+        vec![
+            "true|true|true",
+            "integer:١|group:٬|integer:٢٣٤|group:٬|integer:٥٦٧|group:٬|integer:٨٩٠",
+        ]
     );
 }

@@ -23,10 +23,12 @@
 //!   subtag, `sd` subdivision, Add Likely Subtags, then `001`). An explicit
 //!   calendar slot is returned as the single-element list.
 //! - `getCollations`: an explicit collation slot is returned as the
-//!   single-element list; otherwise ICU4X's baked `CollationMetadataV1`
-//!   dataset is probed for the CLDR tailoring collations and the sorted
-//!   identifiers with data are returned. Identifiers absent from that dataset
-//!   (for example `ducet` in this ICU4X version) are not reported.
+//!   single-element list; otherwise ICU4X's `CollationMetadataV1` data in both
+//!   the baked tries and the embedded ICU4X datagen blob
+//!   (`crates/interpreter/data/collator_search.blob`, `tools/icu-collator-datagen`)
+//!   is probed for the CLDR tailoring collations and the sorted identifiers
+//!   with data are returned. Identifiers absent from both (for example `ducet`
+//!   in this ICU4X version) are not reported.
 //! - `getHourCycles`: an explicit hourCycle slot is returned as the
 //!   single-element list; otherwise the `RegionPreference` lookup region is
 //!   applied to the ICU4X time-pattern lookup and the pattern's primary hour
@@ -51,7 +53,10 @@ use std::cell::RefCell;
 use std::fmt;
 
 use crate::intl::error::IntlError;
-use crate::intl::locale_alias_data::{lookup_hour_cycle_region_preference, lookup_tz_alias};
+use crate::intl::locale_alias_data::{
+    lookup_hour_cycle_language_region_preference, lookup_hour_cycle_region_preference,
+    lookup_tz_alias,
+};
 use icu::calendar::week::{WeekInformation, WeekPreferences};
 use icu::collator::CollatorPreferences;
 use icu::collator::preferences::CollationType;
@@ -64,6 +69,7 @@ use icu::decimal::DecimalFormatter;
 use icu::decimal::options::DecimalFormatterOptions;
 use icu::decimal::preferences::DecimalFormatterPreferences;
 use icu::decimal::provider::{Baked as DecimalBaked, DecimalDigitsV1};
+use icu::locale::extensions::transform::{Value as TransformValue, key as transform_key};
 use icu::locale::extensions::unicode::{Key, Value, key};
 use icu::locale::preferences::extensions::unicode::keywords::{
     CalendarAlgorithm, RegionalSubdivision,
@@ -535,12 +541,12 @@ pub(crate) fn canonicalize_keyword_values(locale: &mut Locale) {
     // (`names` -> `prprname`): ICU4X 2.4's `LocaleCanonicalizer` data does not
     // carry the CLDR transform type aliases, so rewrite the parsed T-extension
     // value through the alias table.
-    let m0_key = key!("m0");
+    let m0_key = transform_key!("m0");
     if let Some(current) = locale.extensions.transform.fields.get(&m0_key).cloned() {
         let raw = current.to_string();
         let canonical = canonicalize_uvalue("m0", &raw);
         if canonical != raw
-            && let Ok(parsed) = Value::try_from_str(&canonical)
+            && let Ok(parsed) = TransformValue::try_from_str(&canonical)
         {
             locale.extensions.transform.fields.set(m0_key, parsed);
         }
@@ -1442,7 +1448,14 @@ const TAILORING_COLLATIONS: [CollationType; 13] = [
 
 /// ECMA-402 CollationsOfLocale. Explicit `[[Collation]]` is returned as the
 /// single-element list; otherwise the locale's supported tailoring collations
-/// are probed from ICU4X's `CollationMetadataV1` compiled data and sorted.
+/// are probed from ICU4X's `CollationMetadataV1` data in both providers —
+/// the baked `icu_collator_data` tries and the official datagen blob embedded
+/// at `crates/interpreter/data/collator_search.blob`
+/// (`tools/icu-collator-datagen`, CLDR 49.0.0 with `search*` collations
+/// enabled). The blob contributes `ko<0x1E>searchjl` and `ln<0x1E>phonetic`,
+/// which the baked tries omit (`Collator::try_new_with_buffer_provider` over
+/// the blob is the constructor used by `usage: "search"`, so the data is
+/// backing real collators).
 pub(crate) fn collations_of_locale(
     locale: &IntlLocale,
     collation: Option<&str>,
@@ -1466,25 +1479,23 @@ pub(crate) fn collations_of_locale(
             id: DataIdentifierBorrowed::for_marker_attributes_and_locale(attrs, &data_locale),
             metadata,
         };
-        match <CollatorBaked as DataProvider<CollationMetadataV1>>::load(&CollatorBaked, request) {
-            Ok(_) => list.push(candidate.as_str().to_owned()),
-            Err(error) if matches!(error.kind, DataErrorKind::IdentifierNotFound) => {}
+        let baked = match <CollatorBaked as DataProvider<CollationMetadataV1>>::load(
+            &CollatorBaked,
+            request,
+        ) {
+            Ok(_) => true,
+            Err(error) if matches!(error.kind, DataErrorKind::IdentifierNotFound) => false,
             Err(error) => return Err(IntlError::DataUnavailable(error.to_string())),
+        };
+        let blob = if baked {
+            false
+        } else {
+            crate::intl::collator::blob_collation_metadata_present(&data_locale, candidate)?
+        };
+        if baked || blob {
+            list.push(candidate.as_str().to_owned());
         }
     }
-    // Host-level override: CLDR 49's timeData / collation data reports "phonetic"
-    // as a supported tailoring for Lingala ("ln"), but ICU4X 2.4's baked
-    // `CollationMetadataV1` carries no LN entry (neither phonetic nor any other
-    // tailoring), so `load(ln + phonetic)` always misses. Inject "phonetic"
-    // here so `Intl.supportedValuesOf("collation")` and
-    // `new Intl.Collator("ln", {collation:"phonetic"})` work per
-    // ECMA-402 CollationsOfLocale.
-    if locale.id.language.as_str() == "ln"
-        && !list.contains(&CollationType::Phonetic.as_str().to_owned())
-    {
-        list.push(CollationType::Phonetic.as_str().to_owned());
-    }
-
     list.sort();
     list.dedup();
     Ok(list)
@@ -1509,6 +1520,20 @@ pub(crate) fn hour_cycles_of_locale(
         return Ok(vec![hour_cycle.to_owned()]);
     }
     let lookup_region = region_preference_lookup_region(locale);
+    // ECMA-402 HourCyclesOfLocale steps 5-6: the `language-region` combination
+    // is consulted before the region-only table. CLDR 49 timeData.json carries
+    // 24 language-region keys (fr-CA h23 vs en-CA h12, ku-SY, ar-001, ...);
+    // `und` has no language-region key and falls through to the region table.
+    if locale.id.language.as_str() != "und" {
+        let language_region = format!(
+            "{}-{}",
+            locale.id.language.as_str().to_ascii_lowercase(),
+            lookup_region.as_str().to_ascii_lowercase()
+        );
+        if let Some(pref) = lookup_hour_cycle_language_region_preference(&language_region) {
+            return Ok(vec![pref.to_owned()]);
+        }
+    }
     // CLDR 49 timeData region preference: h12 / h23 for the lookup region.
     // JP is absent from the table so its ICU4X H11 special case is preserved.
     if let Some(region_pref) =

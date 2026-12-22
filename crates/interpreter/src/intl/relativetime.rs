@@ -23,6 +23,7 @@ use icu::experimental::relativetime::{
 };
 use icu::locale::Locale;
 use icu::locale::extensions::unicode::Value;
+use icu_provider::prelude::DataLocale;
 use writeable::{Part, PartsWrite, Writeable};
 
 /// ECMA-402 `Intl.RelativeTimeFormat` style.
@@ -161,18 +162,11 @@ impl RelativeTimeFormat {
 
     /// Formats `value` in `unit`: a positive value is future ("in N units"),
     /// a negative value past ("N units ago"), exactly as ICU4X interprets the
-    /// sign.
+    /// sign. The text is the concatenation of [`Self::format_to_parts`], so
+    /// the two APIs always agree on separators and parts.
     pub fn format(&self, value: f64, unit: RelativeTimeUnit) -> Result<String, IntlError> {
-        let locale = Locale::try_from_str(&self.locale)
-            .map_err(|e| IntlError::LocaleParse(e.to_string()))?;
-        let decimal = self.decimal_for_value(value)?;
-        let some_options = if self.numeric_auto {
-            RelativeTimeFormatterOptions::default().with_numeric(Numeric::Auto)
-        } else {
-            RelativeTimeFormatterOptions::default()
-        };
-        let formatter = self.build_formatter(&locale, unit, some_options)?;
-        Ok(formatter.format(decimal).write_to_string().into_owned())
+        let parts = self.format_to_parts(value, unit)?;
+        Ok(parts.into_iter().map(|part| part.value).collect())
     }
 
     /// `Intl.RelativeTimeFormat.prototype.formatToParts`. The service layer
@@ -204,7 +198,12 @@ impl RelativeTimeFormat {
             .format(decimal)
             .write_to_parts(&mut collector)
             .map_err(|_| IntlError::InvalidValue("relative time parts write failed".into()))?;
-        Ok(collector.finish())
+        let data_locale = DataLocale::from(&locale);
+        Ok(apply_relative_time_separators(
+            &data_locale,
+            &self.numbering_system,
+            collector.finish(),
+        ))
     }
 
     /// Builds the fixed-decimal value for a relative-time number.
@@ -487,4 +486,45 @@ fn part_type_of(part: Part) -> &'static str {
     } else {
         "literal"
     }
+}
+
+/// Rewrites the `group` and `decimal` parts with the CLDR 49 `(decimal, group)`
+/// separator pair for the resolved `(locale, numbering_system)`, the same
+/// table `Intl.NumberFormat` uses (`number::number_separators_for_data_locale`).
+///
+/// ICU4X's relative-time formatter delegates the interpolated number to
+/// `DecimalFormatter` with the requested numbering system; for systems without
+/// a compiled `DecimalSymbolsV1` entry the formatter falls back to the locale's
+/// `latn` separators (`en` + `arab` renders `١,٢٣٤`), while CLDR 49 gives
+/// `arab`/`arabext` the root pair `٫`/`٬`. ECMA-402 PartitionRelativeTimePattern
+/// formats the value through the `Intl.NumberFormat` of the same resolved
+/// locale/numbering system, so the host restores the CLDR pair to keep
+/// `format`/`formatToParts` consistent with `NumberFormat`.
+fn apply_relative_time_separators(
+    locale_preference_locale: &DataLocale,
+    numbering_system: &str,
+    parts: Vec<RelativeTimePart>,
+) -> Vec<RelativeTimePart> {
+    let Some((decimal, group)) = crate::intl::number::number_separators_for_data_locale(
+        locale_preference_locale,
+        numbering_system,
+    ) else {
+        return parts;
+    };
+    parts
+        .into_iter()
+        .map(|part| match part.part_type {
+            "group" => RelativeTimePart {
+                part_type: part.part_type,
+                value: group.to_owned(),
+                unit: part.unit,
+            },
+            "decimal" => RelativeTimePart {
+                part_type: part.part_type,
+                value: decimal.to_owned(),
+                unit: part.unit,
+            },
+            _ => part,
+        })
+        .collect()
 }
