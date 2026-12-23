@@ -66,6 +66,33 @@ fn native_executions(program: Rc<Program>) -> u64 {
     vm.jit_native_executions()
 }
 
+fn compile_and_run_tiers(source: &str) -> (Result<String, String>, Result<String, String>, u64) {
+    let program = compile(source).expect("source compiles");
+    let interpreted = run_hand_built(Rc::clone(&program), false);
+    let jitted = run_hand_built(Rc::clone(&program), true);
+    let executions = native_executions(Rc::clone(&program));
+    (interpreted, jitted, executions)
+}
+
+fn assert_tiers_agree_native(source: &str, expect_native: bool) -> String {
+    let (interpreted, jitted, executions) = compile_and_run_tiers(source);
+    assert_eq!(interpreted, jitted, "tier disagreement on: {source}");
+    assert!(
+        interpreted.is_ok(),
+        "source must complete: {source}: {interpreted:?}"
+    );
+    assert_eq!(
+        executions > 0,
+        expect_native,
+        "native coverage mismatch on: {source} (native={executions})"
+    );
+    interpreted.expect("asserted complete above")
+}
+
+fn number_key(value: f64) -> String {
+    format!("number:{:016x}", value.to_bits())
+}
+
 /// Builds a chunk from `(instructions, constants, register_count)`.
 fn chunk(instructions: Vec<Instruction>, constants: Vec<Constant>, registers: u32) -> Rc<Program> {
     Rc::new(Program {
@@ -280,11 +307,7 @@ fn differential_cases() -> Vec<(&'static str, Rc<Program>, bool)> {
             ),
             true,
         ),
-        (
-            "add-is-not-native",
-            binary_chunk(BinaryOp::Add, 1.0, 2.0),
-            false,
-        ),
+        ("add-is-native", binary_chunk(BinaryOp::Add, 1.0, 2.0), true),
         (
             "string-const-is-not-native",
             chunk(
@@ -343,35 +366,49 @@ fn differential_chunks_match_interpreter_bit_for_bit() {
 }
 
 #[test]
-fn source_compiled_scripts_stay_interpreted_and_equivalent() {
-    // These sources compile to chunks outside the numeric straight-line
-    // subset; both tiers must agree and neither may run natively.
+fn source_compiled_scripts_match_tiers_with_expected_native_coverage() {
+    // v2 partially compiles scripts: runs of supported numeric/control-flow
+    // instructions execute natively and unsupported instructions (calls,
+    // globals, throw) are deopt points that resume in the interpreter. Both
+    // tiers must agree on every script, and the native coverage must match
+    // the compilation boundary.
     let sources = [
-        "console.log(1 + 2);",
-        "var x = 2 * 3; console.log(x);",
-        "var i = 0; while (i < 3) { i = i + 1; } console.log(i);",
-        "try { throw 1; } catch (e) { console.log(e); }",
-        "function f(a) { return a * 2; } console.log(f(3));",
+        ("console.log(1 + 2);", true),
+        ("var x = 2 * 3; console.log(x);", true),
+        (
+            "var i = 0; while (i < 3) { i = i + 1; } console.log(i);",
+            true,
+        ),
+        ("try { throw 1; } catch (e) { console.log(e); }", false),
+        ("function f(a) { return a * 2; } console.log(f(3));", true),
     ];
-    for source in sources {
+    for (source, expect_native) in sources {
         let program = compile(source).expect("source compiles");
         let interpreted = run_hand_built(Rc::clone(&program), false);
         let jitted = run_hand_built(Rc::clone(&program), true);
         assert_eq!(interpreted, jitted, "tier disagreement on: {source}");
         assert_eq!(
-            native_executions(Rc::clone(&program)),
-            0,
-            "out-of-subset source ran natively: {source}"
+            native_executions(Rc::clone(&program)) > 0,
+            expect_native,
+            "native coverage mismatch on: {source}"
         );
     }
 }
 
 #[test]
 fn shape_gate_classifies_compiled_scripts() {
-    // The compiler always appends `ReturnUndefined`, and expression statements
-    // end in `Pop`, both of which are inside the subset; the operand
-    // instructions decide the classification.
-    let native = ["(2 * 3) - 4 / 2;", "1 - 2 - 3;", "void 0;", "null * null;"];
+    // The shape gate accepts chunks whose instructions are all in the v2
+    // subset (numeric, control flow, simple locals) and rejects whole chunks
+    // that carry unsupported constructs (generators, try handlers, async).
+    let native = [
+        "(2 * 3) - 4 / 2;",
+        "1 - 2 - 3;",
+        "void 0;",
+        "null * null;",
+        "1 + 2;",
+        "var x = 1;",
+        "if (1) { }",
+    ];
     for source in native {
         let program = compile(source).expect("source compiles");
         assert!(
@@ -379,20 +416,138 @@ fn shape_gate_classifies_compiled_scripts() {
             "expected native-subset classification for: {source}"
         );
     }
-    let interpreted = [
-        "1 + 2;",
-        "var x = 1;",
-        "\"a\" + \"b\";",
-        "var o = { x: 1 }; console.log(o.x);",
-        "if (1) { }",
-    ];
-    for source in interpreted {
+    // Whole-chunk rejection applies to the chunk that carries the unsupported
+    // construct: the script chunk for a top-level `try`, the body chunk of a
+    // generator / async function declaration (functions[0] is the script
+    // wrapper whose MakeFunction/GeneratorCreate instructions are deopt
+    // points, not the body).
+    let generator_program = compile("function* g() { yield 1; }").expect("source compiles");
+    let generator_body = generator_program
+        .functions
+        .iter()
+        .find(|chunk| chunk.generator_state_slot.is_some())
+        .expect("generator body chunk present");
+    assert!(
+        !baojs_interpreter::jit::chunk_shape_supported(generator_body),
+        "expected whole-chunk rejection for the generator body"
+    );
+    let try_program = compile("try { 1; } catch (e) { 2; }").expect("source compiles");
+    assert!(
+        !baojs_interpreter::jit::chunk_shape_supported(&try_program.functions[0]),
+        "expected whole-chunk rejection for a chunk with handlers"
+    );
+    let async_program = compile("async function f() { await 1; }").expect("source compiles");
+    let async_body = async_program
+        .functions
+        .iter()
+        .find(|chunk| chunk.is_async)
+        .expect("async body chunk present");
+    assert!(
+        !baojs_interpreter::jit::chunk_shape_supported(async_body),
+        "expected whole-chunk rejection for the async body"
+    );
+    for source in ["\"a\" + \"b\";", "var o = { x: 1 }; console.log(o.x);"] {
         let program = compile(source).expect("source compiles");
-        assert!(
-            !baojs_interpreter::jit::chunk_shape_supported(&program.functions[0]),
-            "expected interpreter-only classification for: {source}"
-        );
+        let interpreted = run_hand_built(Rc::clone(&program), false);
+        let jitted = run_hand_built(Rc::clone(&program), true);
+        assert_eq!(interpreted, jitted, "tier disagreement on: {source}");
     }
+}
+
+#[test]
+fn loop_arith_matches_interpreter_native() {
+    let key = assert_tiers_agree_native(
+        "var i = 0; var s = 0; while (i < 100) { s = s + i * 3 - 1; i = i + 1; } s;",
+        true,
+    );
+    assert_eq!(key, number_key(14750.0));
+}
+
+#[test]
+fn branch_compare_logical_matches_interpreter_native() {
+    let key = assert_tiers_agree_native(
+        "var n = 0; var i = 0; while (i < 100) { if (i % 3 === 0 && i % 5 !== 0) { n = n + 1; } i = i + 1; } n;",
+        true,
+    );
+    assert_eq!(key, number_key(27.0));
+}
+
+#[test]
+fn bitwise_loop_matches_interpreter_native() {
+    let _ = assert_tiers_agree_native(
+        "var x = 0; var i = 0; while (i < 100) { x = (x ^ i) << 1; i = i + 1; } x;",
+        true,
+    );
+}
+
+#[test]
+fn function_parameter_chunk_matches_and_runs_native() {
+    let single = assert_tiers_agree_native("function inc(v) { return v + 1; } inc(41);", true);
+    assert_eq!(single, number_key(42.0));
+    let double = assert_tiers_agree_native("function add(a, b) { return a + b; } add(2, 3);", true);
+    assert_eq!(double, number_key(5.0));
+}
+
+#[test]
+fn partial_deopt_resumes_equivalently() {
+    let _ = assert_tiers_agree_native(
+        "var i = 0; while (i < 3) { i = i + 1; } console.log(i);",
+        true,
+    );
+}
+
+#[test]
+fn nan_zero_infinity_semantics_match() {
+    let cases = [
+        ("0/0 !== 0/0;", key(&Value::Boolean(true))),
+        ("0/0 === 0/0;", key(&Value::Boolean(false))),
+        ("-0 === 0;", key(&Value::Boolean(true))),
+        ("1 / (-0);", number_key(f64::NEG_INFINITY)),
+        ("1 / 0;", number_key(f64::INFINITY)),
+        ("1e308 * 10;", number_key(f64::INFINITY)),
+        (
+            "(function () { var a = 0/0; return a < 1; })();",
+            key(&Value::Boolean(false)),
+        ),
+        (
+            "(function () { var a = 0/0; return a >= 1; })();",
+            key(&Value::Boolean(false)),
+        ),
+    ];
+    for (source, expected) in cases {
+        let actual = assert_tiers_agree_native(source, true);
+        assert_eq!(actual, expected, "unexpected result on: {source}");
+    }
+}
+
+#[test]
+fn to_int32_boundaries_match_interpreter() {
+    let cases = [
+        ("1e10 | 0;", number_key(1410065408.0)),
+        ("(-1) >>> 0;", number_key(4294967295.0)),
+        ("0/0 ^ 1;", number_key(1.0)),
+        ("(1/0) << 1;", number_key(0.0)),
+        ("2.5 | 0;", number_key(2.0)),
+        ("-2.5 | 0;", number_key(-2.0)),
+        ("1 << 32;", number_key(1.0)),
+        ("-8 >> 1;", number_key(-4.0)),
+        ("5 % 2;", number_key(1.0)),
+        ("-5 % 2;", number_key(-1.0)),
+        ("2 ** 10;", number_key(1024.0)),
+    ];
+    for (source, expected) in cases {
+        let actual = assert_tiers_agree_native(source, true);
+        assert_eq!(actual, expected, "unexpected result on: {source}");
+    }
+}
+
+#[test]
+fn wrapper_loop_typeof_bigint_pattern_runs_native() {
+    let key = assert_tiers_agree_native(
+        "(function () { for (var i = 0; i < 3; i++) { } return i; })();",
+        true,
+    );
+    assert_eq!(key, number_key(3.0));
 }
 
 #[test]

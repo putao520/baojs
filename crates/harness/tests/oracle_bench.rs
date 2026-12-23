@@ -168,6 +168,66 @@ fn cli_bench_wrapped_defaults_false_and_parses_with_cases() {
     let defaults = parse_args_from(cli_args(&["--bench-wrapped"]))
         .expect("--bench-wrapped alone uses default cases");
     assert!(defaults.bench_wrapped);
+    assert_eq!(wrapped.jit_threshold, None);
+    assert_eq!(defaults.jit_threshold, None);
+}
+
+#[test]
+fn cli_bench_wrapped_jit_threshold_parses_and_requires_wrapped_mode() {
+    let with_jit = parse_args_from(cli_args(&["--bench-wrapped", "--jit-threshold", "0"]))
+        .expect("--bench-wrapped --jit-threshold 0");
+    assert!(with_jit.bench_wrapped);
+    assert_eq!(with_jit.jit_threshold, Some(0));
+
+    let with_value = parse_args_from(cli_args(&[
+        "--bench-wrapped",
+        "--cases",
+        "cases.json",
+        "--jit-threshold",
+        "1000",
+    ]))
+    .expect("--bench-wrapped --jit-threshold 1000");
+    assert_eq!(with_value.jit_threshold, Some(1000));
+
+    let missing = parse_args_from(cli_args(&["--bench-wrapped", "--jit-threshold"]))
+        .err()
+        .expect("missing --jit-threshold value must fail");
+    assert!(
+        missing.contains("--jit-threshold needs a value"),
+        "error: {missing}"
+    );
+
+    let invalid = parse_args_from(cli_args(&["--bench-wrapped", "--jit-threshold", "x"]))
+        .err()
+        .expect("non-numeric --jit-threshold must fail");
+    assert!(
+        invalid.contains("invalid --jit-threshold"),
+        "error: {invalid}"
+    );
+
+    let negative = parse_args_from(cli_args(&["--bench-wrapped", "--jit-threshold", "-1"]))
+        .err()
+        .expect("negative --jit-threshold must fail");
+    assert!(
+        negative.contains("invalid --jit-threshold"),
+        "error: {negative}"
+    );
+
+    let outside_wrapped = parse_args_from(cli_args(&["--jit-threshold", "0"]))
+        .err()
+        .expect("--jit-threshold requires --bench-wrapped");
+    assert!(
+        outside_wrapped.contains("require --bench-wrapped"),
+        "error: {outside_wrapped}"
+    );
+
+    let with_bench = parse_args_from(cli_args(&["--bench", "--jit-threshold", "0"]))
+        .err()
+        .expect("--jit-threshold with --bench must fail");
+    assert!(
+        with_bench.contains("require --bench-wrapped"),
+        "error: {with_bench}"
+    );
 }
 
 #[test]
@@ -1170,6 +1230,10 @@ mod process {
         assert_eq!(line["iterations"], 5);
         assert_eq!(line["warmup"], 1);
         assert_eq!(line["startup_reps"], 2);
+        assert!(
+            line.get("jit_threshold").is_none(),
+            "jit_threshold must be omitted when --jit-threshold is not passed: {line}"
+        );
         assert_eq!(
             line["metric"],
             "wrapped oracle_wrapper_script(warmup+iterations) wall-clock minus wrapper(0) startup, compile excluded, in-process"
@@ -1217,6 +1281,61 @@ mod process {
             None
         };
         assert_eq!(parsed.get("wrapped-case"), Some(&expected));
+    }
+
+    #[test]
+    fn bench_wrapped_with_jit_threshold_records_config_and_is_consumable() {
+        let dir = TestDir::new("wrapped-jit");
+        let cases = write_file(
+            dir.path(),
+            "cases.json",
+            &cases_json(&[(
+                "jit-loop",
+                1,
+                50,
+                "var i = 0; var s = 0; while (i < 50) { s = s + i; i = i + 1; }",
+            )]),
+        );
+        let output = run_harness(&[
+            "--bench-wrapped",
+            "--cases",
+            path_str(&cases),
+            "--jit-threshold",
+            "0",
+            "--oracle-startup-warmup",
+            "1",
+            "--oracle-startup-reps",
+            "2",
+            "--oracle-noise-floor-ms",
+            "0",
+        ]);
+        assert_success(&output);
+        let lines = parse_jsonl(&output.stdout);
+        assert_eq!(lines.len(), 1, "one wrapped line per case");
+        let line = &lines[0];
+        assert_eq!(line["schema"], "baojs-bench-wrapped-v1");
+        assert_eq!(line["case"], "jit-loop");
+        assert_eq!(line["iterations"], 50);
+        assert_eq!(line["warmup"], 1);
+        assert_eq!(line["jit_threshold"], 0);
+        let status = line["status"].as_str().expect("status string");
+        assert!(
+            matches!(status, "ok" | "startup-noise" | "startup-dominated"),
+            "unexpected status {status}: {line}"
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        let parsed = super::parse_baojs_bench(&text).expect("wrapped jit output must parse");
+        let expected = if status == "ok" {
+            let value = line["ns_per_op"].as_f64().expect("ok ns_per_op");
+            if value.is_finite() && value > 0.0 {
+                Some(value)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        assert_eq!(parsed.get("jit-loop"), Some(&expected));
     }
 
     #[test]

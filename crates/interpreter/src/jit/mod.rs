@@ -9,6 +9,9 @@
 //!
 //! *   [`tier`] — per-chunk tier state machine and safe-point decisions.
 //! *   [`roots`] — external-root registry for JIT-held `Value`s.
+//! *   [`cfg`] — Tier-1 v2 static analysis: register-kind dataflow, basic-
+//!     block CFG, per-step `Native`/`Deopt` classification and the
+//!     flushable-at-deopt eligibility check.
 //! *   [`compiler`] — bytecode `Chunk` → Cranelift CLIF → native code via
 //!     `Context::compile` + `JITModule::define_function_bytes` +
 //!     `ModuleReloc::from_mach_reloc` (the stack-map-capable path).
@@ -44,9 +47,11 @@
 //! 3.  **No direct object mutation.** Native code never touches object
 //!     memory; the only heap seam is the property-access helpers, which route
 //!     through `Value::set_property` (Proxy traps, accessor setters, `[[Set]]`
-//!     invariants, `gc::note_*` write barriers). Tier-1 v1 emits no
-//!     property-access instruction at all — `GetProp`/`SetProp`/`GetElem`/
-//!     `SetElem` are shape-rejections.
+//!     invariants, `gc::note_*` write barriers). Tier-1 v2 supports numeric
+//!     control flow with partial compilation: instructions outside the native
+//!     set (`GetProp`/`SetProp`/`GetElem`/`SetElem`/`Call`/`GetGlobal`/…)
+//!     are precise deopt points (register flush + `jit_deopt`), and the
+//!     interpreter resumes at the deopt instruction.
 //!
 //! # Deopt strategy (Tier-1 Option A)
 //!
@@ -62,22 +67,30 @@
 //! *   The compiled function's ABI is
 //!     `extern "C" fn(registers: *mut Value, count: usize, out: *mut Value) -> i32`
 //!     where `registers` is the interpreter frame's own array.
-//! *   Unsupported instructions never reach native code: a chunk is compiled
-//!     only when [`compiler::chunk_shape_supported`] certifies every
-//!     instruction (whole-chunk-or-nothing — no partial translation can change
-//!     observable behaviour).
-//! *   Every deopt path (entry-invariant failure, fall-out-of-body) is a
-//!     **helper-call deopt**: the generated code calls `jit_deopt(status,
-//!     resume_pc)` (an imported symbol resolved at module finalization) and
-//!     returns `-1`; the driver in `vm.rs` sets `frame.pc = resume_pc` and the
-//!     interpreter resumes on the same register array.
-//! *   The native subset is side-effect free (register arithmetic and
-//!     control-flow-free straight-line code), so resuming at `resume_pc`
-//!     cannot replay or skip any observable effect.
+//! *   [`cfg::analyze`] certifies the chunk's register-kind dataflow; the
+//!     instructions outside the native set become **deopt points** (the
+//!     generated code flushes every flushable register by kind through
+//!     `jit_helper_set_register` before calling `jit_deopt`). Chunks whose
+//!     dataflow leaves a non-flushable live register (`Unknown`,
+//!     `TypeOfTag`, `StringConst`) at a reachable deopt point, and chunks
+//!     with unsupported structural shapes (generators, async, handlers, the
+//!     arguments object, mapped or cell parameters), are rejected wholesale
+//!     by [`compiler::chunk_shape_supported`].
+//! *   Every deopt path (entry-invariant failure, unsupported instruction,
+//!     fall-out-of-body) is a **helper-call deopt**: the generated code calls
+//!     `jit_deopt(status, resume_pc)` (an imported symbol resolved at module
+//!     finalization) and returns `-1`; the driver in `vm.rs` sets
+//!     `frame.pc = resume_pc` and the interpreter resumes on the same
+//!     register array, whose flushable slots were written back with their
+//!     exact `Value` kind (non-flushable kinds cannot be live there).
+//! *   The native subset is side-effect free (register arithmetic, local
+//!     stores, comparisons, branches and returns), so resuming at
+//!     `resume_pc` cannot replay or skip any observable effect.
 //!
 //! Precise stack-map deopt and OSR are deferred to the arena/GcHandle wave
 //! (REQ-009); see `docs/cranelift-evaluation.md` §7-§8.
 
+pub mod cfg;
 pub mod compiler;
 pub mod deopt;
 pub mod helpers;

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-baojs-interpreter = { path = "../interpreter" }
+baojs-interpreter = { path = "../interpreter", features = ["jit"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"

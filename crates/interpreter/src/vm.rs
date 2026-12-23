@@ -3539,11 +3539,12 @@ impl Vm {
     /// nothing after a deopt and resuming at the recorded `resume_pc` is
     /// exactly equivalent to interpreting the chunk from the start.
     ///
-    /// `NotAttempted` means the JIT is off, the frame is not at a chunk entry
-    /// (`pc != 0`), or the chunk has a destination (`return_dst`) — the last
-    /// case keeps native execution on the destination-less path so the
-    /// interpreter's `Return` handling is applied by `return_from_frame` in
-    /// exactly one place.
+    /// `NotAttempted` means the JIT is off or the frame is not at a chunk
+    /// entry (`pc != 0`). Frames with a call destination (`return_dst`) may
+    /// enter native code: on native success `run_native_chunk` calls
+    /// `return_from_frame`, which writes the completion value into the
+    /// caller's destination register and returns `Ok(None)` (no value escapes
+    /// to the driven span).
     #[cfg(feature = "jit")]
     fn jit_safe_point(&mut self) -> Result<JitOutcome, JsError> {
         let Some(jit) = self.jit.as_ref() else {
@@ -3553,7 +3554,7 @@ impl Vm {
         let Some(frame) = self.frames.last() else {
             return Ok(JitOutcome::NotAttempted);
         };
-        if frame.pc != 0 || frame.return_dst.is_some() {
+        if frame.pc != 0 {
             return Ok(JitOutcome::NotAttempted);
         }
         let program = frame.program.clone();
@@ -3627,15 +3628,15 @@ impl Vm {
     /// @trace REQ-BAOJS-011 enters a compiled chunk on the current frame.
     ///
     /// On success the native code boxed the completion value into `out`; the
-    /// chunk is straight-line with no handlers and no `return_dst`, so the
     /// completion goes through the ordinary frame unwind
-    /// (`return_from_frame`) exactly as an interpreted destination-less
-    /// `Return` would.
+    /// (`return_from_frame`), which handles a caller destination register
+    /// (`return_dst`) or a destination-less completion.
     ///
-    /// On a deopt the frame's register array is untouched (native code never
-    /// writes it), and `frame.pc` is set to the recorded resume instruction —
-    /// or the chunk is permanently rejected when a retry could loop (an entry
-    /// invariant failure leaves `pc == 0`, the only re-entrant native point).
+    /// On a deopt the flush already wrote the live registers by kind into the
+    /// frame's register array, and `frame.pc` is set to the recorded resume
+    /// instruction — or the chunk is permanently rejected when
+    /// `resume_pc == 0` (an entry-invariant failure or a deopt at pc 0 would
+    /// repeat on every entry).
     #[cfg(feature = "jit")]
     fn run_native_chunk(
         &mut self,
@@ -3671,8 +3672,9 @@ impl Vm {
         if status == 0 {
             // SAFETY: the callee initialised `out` on success.
             let value = unsafe { out.assume_init() };
-            // The frame was certified destination-less, so the completion
-            // value leaves through the run loop's own return path.
+            // The completion goes through the ordinary frame unwind, which
+            // writes a caller destination register or yields the value to
+            // the run loop for a destination-less frame.
             let outcome = self.return_from_frame(value)?;
             Ok(JitOutcome::FrameReturned(outcome))
         } else {
@@ -3820,8 +3822,9 @@ impl Vm {
                         }
                         return Ok(Some(value));
                     }
-                    // The frame returned for a caller (`return_dst`); the safe
-                    // point never runs such frames, so this is defensive only.
+                    // The frame returned into a caller's destination register
+                    // (`return_dst`); `return_from_frame` already wrote it, so
+                    // the loop continues with the caller.
                     continue;
                 }
             }

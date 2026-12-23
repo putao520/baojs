@@ -198,6 +198,9 @@ pub(crate) struct Options {
     bench_phases: bool,
     /// @trace REQ-BAOJS-018 in-process wrapped benchmark mode.
     pub(crate) bench_wrapped: bool,
+    /// @trace REQ-BAOJS-018/REQ-BAOJS-011 optional Tier-1 JIT promotion
+    /// threshold for `--bench-wrapped` VMs (`None` = interpreter only).
+    pub(crate) jit_threshold: Option<u32>,
     cases: PathBuf,
     /// @trace REQ-PURE-015 leak-soak mode (slice 4a carrier).
     soak: Option<SoakOptions>,
@@ -243,6 +246,7 @@ where
         bench: false,
         bench_phases: false,
         bench_wrapped: false,
+        jit_threshold: None,
         cases: default_bench_cases(),
         soak: None,
         bench_oracle: false,
@@ -288,6 +292,15 @@ where
             "--bench" => options.bench = true,
             "--bench-phases" => options.bench_phases = true,
             "--bench-wrapped" => options.bench_wrapped = true,
+            "--jit-threshold" => {
+                options.jit_threshold = Some(
+                    arguments
+                        .next()
+                        .ok_or("--jit-threshold needs a value")?
+                        .parse()
+                        .map_err(|error| format!("invalid --jit-threshold: {error}"))?,
+                );
+            }
             "--soak" => {
                 options.soak = Some(SoakOptions {
                     script: PathBuf::from(arguments.next().ok_or("--soak needs a value")?),
@@ -386,7 +399,7 @@ where
                 );
                 println!("       baojs-harness --bench [--cases <json>]");
                 println!(
-                    "       baojs-harness --bench-wrapped [--cases <json>] [--oracle-startup-warmup K] [--oracle-startup-reps R] [--oracle-noise-floor-ms M]"
+                    "       baojs-harness --bench-wrapped [--cases <json>] [--jit-threshold N] [--oracle-startup-warmup K] [--oracle-startup-reps R] [--oracle-noise-floor-ms M]"
                 );
                 println!("       baojs-harness --bench-phases [--cases <json>]");
                 println!("       baojs-harness --soak <script> [--rounds N] [--alloc-budget B]");
@@ -412,6 +425,9 @@ where
     }
     if options.bench_phases && options.test262_root.is_some() {
         return Err("--bench-phases and --test262-root are mutually exclusive".to_owned());
+    }
+    if options.jit_threshold.is_some() && !options.bench_wrapped {
+        return Err("--jit-threshold: require --bench-wrapped".to_owned());
     }
     if options.bench_wrapped {
         if options.bench {
@@ -2209,6 +2225,11 @@ fn run_bench_wrapped(options: &Options) -> Result<(), String> {
                     Rc::clone(&zero_program),
                     Box::new(baojs_interpreter::NullHost),
                 );
+                if let Some(threshold) = options.jit_threshold {
+                    vm.enable_jit(threshold).map_err(|error| {
+                        format!("bench `{}` enable_jit failed: {error}", case.name)
+                    })?;
+                }
                 vm.run().map_err(|error| {
                     format!("bench `{}` startup wrapper failed: {error}", case.name)
                 })?;
@@ -2230,6 +2251,11 @@ fn run_bench_wrapped(options: &Options) -> Result<(), String> {
                     Rc::clone(&total_program),
                     Box::new(baojs_interpreter::NullHost),
                 );
+                if let Some(threshold) = options.jit_threshold {
+                    vm.enable_jit(threshold).map_err(|error| {
+                        format!("bench `{}` enable_jit failed: {error}", case.name)
+                    })?;
+                }
                 vm.run().map_err(|error| {
                     format!("bench `{}` measured wrapper failed: {error}", case.name)
                 })?;
@@ -2262,6 +2288,9 @@ fn run_bench_wrapped(options: &Options) -> Result<(), String> {
         });
         if let Some(delta_ns) = delta_ns {
             line["delta_ns"] = json!(delta_ns);
+        }
+        if let Some(threshold) = options.jit_threshold {
+            line["jit_threshold"] = json!(threshold);
         }
         println!("{line}");
     }

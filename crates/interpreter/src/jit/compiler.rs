@@ -1,45 +1,60 @@
-//! Bytecode `Chunk` → Cranelift CLIF → native code.
+//! Bytecode `Chunk` → Cranelift CLIF → native code (Tier-1 v2).
 //!
 //! @trace REQ-BAOJS-011 Tier-1 baseline JIT compilation.
 //!
 //! # Compilation model
 //!
-//! Tier-1 v1 compiles **straight-line numeric scripts** (no functions, no
-//! parameters, no jumps, no cells) into native code through the
-//! stack-map-capable path —
-//! `Context::compile` → `compiled_code().buffer` → `ModuleReloc::from_mach_reloc`
-//! → `JITModule::define_function_bytes`. Widening the subset (back-edges via
-//! block parameters, function chunks via typed parameters) is a pure extension
-//! of [`chunk_shape_supported`] and the translation arms below; nothing in the
-//! tier machine, the GC contract, or the deopt protocol changes.
+//! Tier-1 v2 compiles a chunk's **numeric control flow** into native code
+//! through the stack-map-capable path — `Context::compile` →
+//! `compiled_code().buffer` → `ModuleReloc::from_mach_reloc` →
+//! `JITModule::define_function_bytes` — using the static analysis from
+//! [`crate::jit::cfg`]:
 //!
-//! ## Native subset (v1)
+//! *   [`cfg::structural_ok`] rejects chunk shapes that need frame machinery
+//!     the native ABI does not carry (generators, async, handlers, the
+//!     arguments object, mapped parameters, cells on parameters, out-of-range
+//!     registers).
+//! *   [`cfg::analyze`] builds the basic-block CFG, computes the register-kind
+//!     environment at every reachable instruction, classifies every step as
+//!     `Native` or `Deopt`, and verifies that no reachable deopt point leaves
+//!     a **non-flushable** register live (otherwise the chunk is rejected
+//!     wholesale).
+//! *   Instructions the native set covers are lowered to CLIF (arithmetic,
+//!     comparisons, bitwise operators via helpers, `typeof`,
+//!     `Const`/`Move`/`LoadReg`/`StoreReg`/`Pop`, `Jump`/`JumpIf*`, `Return`).
+//! *   Any other instruction is a **deopt point**: before handing control back
+//!     to the interpreter the generated code flushes every flushable register
+//!     into the frame's register array (by static kind), then calls
+//!     `jit_deopt(UnsupportedInstruction, pc)` and returns `-1`; `vm.rs` sets
+//!     `frame.pc = pc` and the interpreter resumes on the same register array.
+//!
+//! ## Native instruction set
 //!
 //! | bytecode | lowering |
 //! |---|---|
-//! | `Const` Number/Boolean/Null/Undefined | `f64const` placeholder + static kind |
-//! | `Move` / `LoadReg` / `Pop` | register-to-register copy (value + static kind) |
-//! | `Binary` Sub/Mul/Div | `fsub`/`fmul`/`fdiv` over ToNumber placeholders |
-//! | `Unary` Plus/Minus/Void | identity / `fneg` / `NaN` placeholder |
+//! | `Const` Number/Boolean/Null/Undefined/String | `f64const` placeholder + static kind |
+//! | `LoadReg` / `Move` / `StoreReg` / `Pop` | register-to-register copy |
+//! | `Binary` Add/Sub/Mul/Div | `fadd`/`fsub`/`fmul`/`fdiv` |
+//! | `Binary` Rem/Pow/BitAnd/BitOr/BitXor/Shl/Shr/UShr | helper call (returns f64) |
+//! | `Binary` Less/LessEq/Greater/GreaterEq | `fcmp` + `select` to 0/1 placeholder |
+//! | `Binary` StrictEq/StrictNe | per-class numeric compare, or constant-folded `typeof`/string compare |
+//! | `Unary` Plus/Minus/BitNot/Void/TypeOf/Not | identity/`fneg`/`to_int32`+`bnot`/NaN/constant/truthiness |
+//! | `Jump` / `JumpIfFalse` / `JumpIfTrue` | `jump` / `brif` on `fcmp(OrderedNotEqual, x, 0)` |
 //! | `Return` / `ReturnUndefined` | box through a helper call and return `0` |
 //!
-//! Anything else rejects the whole chunk at [`chunk_shape_supported`]; the
-//! chunk then stays interpreted for its whole life. There is no partial
-//! translation: an instruction either has exact native semantics or the chunk
-//! never reaches native code.
+//! Anything else (`Call`, `GetGlobal`, property access, `NewObject`, …) is a
+//! deopt point. The chunk still compiles if its dataflow allows flushing every
+//! live register at those points.
 //!
 //! ## Register model
 //!
 //! Each bytecode register becomes one CLIF `F64` variable holding the
-//! **ToNumber placeholder** of the logical value:
+//! **placeholder** of its static [`cfg::RegKind`]:
 //! `Number(n)` → `n`, `Boolean(b)` → `0`/`1`, `Null` → `0.0`,
-//! `Undefined` → `NaN`. Every register starts as `Undefined` (the fresh-frame
-//! value: the shape check rejects parameters, cells and the arguments object),
-//! so a placeholder is always exactly `ToNumber(value)` and the arithmetic
-//! operators are plain IEEE `fsub`/`fmul`/`fdiv` with ECMAScript numeric
-//! semantics (NaN propagation, ±Infinity division, null→0, `-0` via `fneg`).
-//! Boxing at `Return` uses the statically tracked kind of the returned
-//! register (no runtime dispatch, no merge analysis needed in a straight line).
+//! `Undefined` → `NaN`, `TypeOfTag`/`StringConst` → `0.0` (the value is not
+//! numerically meaningful and can only be consumed by constant-folded
+//! operations), `Unknown` → `NaN`. Entry registers are the declared
+//! parameters (`Number`, verified by the entry guard) followed by `Undefined`.
 //!
 //! ## Frame ABI
 //!
@@ -48,24 +63,33 @@
 //! ```
 //!
 //! * `registers` — the interpreter frame's own `Vec<Value>` register array.
-//!   Native code only **reads** it (entry invariant check); the array is never
-//!   written, so every deopt resumes on an untouched, fully owned register set
-//!   (each element a genuine `Value` whose `Rc`s are real strong references —
-//!   the trial-deletion GC treats the frame as a root exactly as before).
+//!   Native code reads it at entry (parameter loads + entry guard) and writes
+//!   it only on a deopt flush (through `jit_helper_set_register`, an ordinary
+//!   ownership assignment, so every slot still holds a real owned `Value`).
 //! * `out` — uninitialised storage; on success (`return 0`) the boxing helper
 //!   wrote the completion `Value` there with an ownership assignment.
 //! * `-1` — deopt; the `jit_deopt` helper recorded the reason and resume `pc`.
 //!
 //! ## Helper-call surface
 //!
-//! Five imported symbols, declared with `Module::declare_function(Linkage::Import)`
-//! and resolved at `finalize_definitions` time:
+//! Imported symbols declared with `Module::declare_function(Linkage::Import)`
+//! and resolved at `finalize_definitions` time (names in [`symbols`]):
 //!
-//! * `baojs_jit_check_entry(registers, count) -> i32` — fresh-frame invariant.
-//! * `baojs_jit_box_number(out, f64)` / `baojs_jit_box_null(out)` /
-//!   `baojs_jit_box_undefined(out)` — ownership-assigning box writes.
-//! * `baojs_jit_deopt(status, resume_pc) -> i32` — records the pending deopt and
-//!   returns `-1`.
+//! * `baojs_jit_check_entry(registers, count) -> i32` /
+//!   `baojs_jit_check_entry_params(registers, count, params) -> i32` — entry
+//!   invariant guard (fresh frame, or first `params` numbers + rest undefined).
+//! * `baojs_jit_param_number(registers, index) -> f64` — parameter read after
+//!   the guard certified it is a `Number`.
+//! * `baojs_jit_box_number(out, f64)` / `baojs_jit_box_boolean(out, i32)` /
+//!   `baojs_jit_box_null(out)` / `baojs_jit_box_undefined(out)` —
+//!   ownership-assigning box writes.
+//! * `baojs_jit_to_int32(f64) -> i32`, `baojs_jit_rem`/`pow`/`bit_and`/
+//!   `bit_or`/`bit_xor`/`shl`/`shr`/`ushr` `(f64, f64) -> f64` — numeric
+//!   operators Cranelift has no instruction (or no matching JS semantics) for.
+//! * `baojs_jit_set_register(registers, slot: usize, value: f64, kind: i32)` —
+//!   deopt flush write; `kind` is 0 undefined / 1 null / 2 number / 3 boolean.
+//! * `baojs_jit_deopt(status, resume_pc) -> i32` — records the pending deopt
+//!   and returns `-1`.
 //!
 //! No helper allocates, mutates the heap, or can trigger a collection, so no
 //! GC safepoint exists inside native code (see `jit/mod.rs` GC contract).
@@ -73,8 +97,8 @@
 use std::collections::HashMap;
 
 use baojs_bytecode::{BinaryOp, Chunk, Constant, Instruction, UnaryOp};
-use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, UserFuncName, types};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, UserFuncName, Value, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, isa::OwnedTargetIsa};
 use cranelift_control::ControlPlane;
@@ -82,6 +106,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc, default_libcall_names};
 
+use crate::jit::cfg;
+use crate::jit::cfg::{Analysis, RegKind, StepAction};
 use crate::jit::deopt::DeoptReason;
 use crate::jit::helpers as helper_fns;
 
@@ -89,9 +115,22 @@ use crate::jit::helpers as helper_fns;
 /// `JITBuilder::symbol` registration and the `declare_function` declarations.
 pub(crate) mod symbols {
     pub const CHECK_ENTRY: &str = "baojs_jit_check_entry";
+    pub const CHECK_ENTRY_PARAMS: &str = "baojs_jit_check_entry_params";
+    pub const PARAM_NUMBER: &str = "baojs_jit_param_number";
     pub const BOX_NUMBER: &str = "baojs_jit_box_number";
+    pub const BOX_BOOLEAN: &str = "baojs_jit_box_boolean";
     pub const BOX_NULL: &str = "baojs_jit_box_null";
     pub const BOX_UNDEFINED: &str = "baojs_jit_box_undefined";
+    pub const TO_INT32: &str = "baojs_jit_to_int32";
+    pub const REM: &str = "baojs_jit_rem";
+    pub const POW: &str = "baojs_jit_pow";
+    pub const BIT_AND: &str = "baojs_jit_bit_and";
+    pub const BIT_OR: &str = "baojs_jit_bit_or";
+    pub const BIT_XOR: &str = "baojs_jit_bit_xor";
+    pub const SHL: &str = "baojs_jit_shl";
+    pub const SHR: &str = "baojs_jit_shr";
+    pub const USHR: &str = "baojs_jit_ushr";
+    pub const SET_REGISTER: &str = "baojs_jit_set_register";
     pub const DEOPT: &str = "baojs_jit_deopt";
 }
 
@@ -174,94 +213,14 @@ impl std::fmt::Display for JitCompileError {
     }
 }
 
-/// Static kind of a register in the native fast path. The placeholder `f64`
-/// always equals `ToNumber(kind_value)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RegKind {
-    Undefined,
-    Null,
-    Number,
-}
-
-impl RegKind {
-    /// Placeholder value of a register that holds this kind before any
-    /// arithmetic runs on it. `Number` registers are always defined by an
-    /// instruction before being read, so their initial placeholder is never
-    /// observed.
-    fn placeholder(self) -> f64 {
-        match self {
-            Self::Undefined => f64::NAN,
-            Self::Null => 0.0,
-            Self::Number => f64::NAN,
-        }
-    }
-}
-
-/// Per-chunk static register environment. Registers start as `Undefined` (the
-/// fresh-frame value), so a miss means `Undefined`.
-type RegEnv = HashMap<u32, RegKind>;
-
-fn kind_of(env: &RegEnv, register: u32) -> RegKind {
-    env.get(&register).copied().unwrap_or(RegKind::Undefined)
-}
-
-/// Static coverage analysis for Tier-1 v1.
+/// Static coverage analysis for Tier-1 v2.
 ///
-/// Returns `true` only when translating the chunk with the numeric fast path
-/// is exactly equivalent to interpreting it. The conservative rejections are
-/// the honest Tier-1 boundary, not placeholders:
-///
-/// * generators / async bodies suspend mid-frame (no resumption model),
-/// * try regions, parameters, cells, upvalues and the arguments object need
-///   frame machinery the native ABI does not carry,
-/// * any control flow would require merge analysis of register kinds,
-/// * string/BigInt coercion, equality (NaN vs undefined differ from `fcmp`),
-///   comparisons (Boolean results need value-kind plumbing), property access,
-///   calls and throws need helper semantics not emitted in v1.
+/// Returns `true` exactly when [`JitCompiler::compile_chunk`] accepts the
+/// chunk: the structural gate passes and the register-kind dataflow analysis
+/// succeeds (every deopt point has only flushable live registers). See
+/// [`crate::jit::cfg`] for the analysis rules.
 pub fn chunk_shape_supported(chunk: &Chunk) -> bool {
-    if chunk.generator_state_slot.is_some()
-        || chunk.is_async
-        || !chunk.handlers.is_empty()
-        || chunk.parameters != 0
-        || chunk.arguments_slot.is_some()
-        || chunk.parameter_map.iter().any(Option::is_some)
-        || !chunk.upvalues.is_empty()
-        || chunk.self_capture
-        || !chunk.locals.is_empty()
-    {
-        return false;
-    }
-    chunk
-        .instructions
-        .iter()
-        .all(|instruction| match instruction {
-            // `Const` carries a *constant-pool index*; resolve it against the
-            // chunk's pool and accept only the numeric-ish constants whose
-            // ToNumber placeholder is statically expressible.
-            Instruction::Const { constant, .. } => chunk
-                .constants
-                .get(usize::try_from(*constant).unwrap_or(usize::MAX))
-                .is_some_and(|constant| {
-                    matches!(
-                        constant,
-                        Constant::Number(_)
-                            | Constant::Boolean(_)
-                            | Constant::Null
-                            | Constant::Undefined
-                    )
-                }),
-            Instruction::Move { .. } | Instruction::LoadReg { .. } | Instruction::Pop { .. } => {
-                true
-            }
-            Instruction::Binary { op, .. } => {
-                matches!(op, BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div)
-            }
-            Instruction::Unary { op, .. } => {
-                matches!(op, UnaryOp::Plus | UnaryOp::Minus | UnaryOp::Void)
-            }
-            Instruction::Return { .. } | Instruction::ReturnUndefined => true,
-            _ => false,
-        })
+    cfg::chunk_supported(chunk)
 }
 
 /// The Tier-1 compiler: owns one Cranelift `JITModule`, the reusable
@@ -272,9 +231,22 @@ pub struct JitCompiler {
     ctx: Context,
     func_ctx: FunctionBuilderContext,
     check_entry: FuncId,
+    check_entry_params: FuncId,
+    param_number: FuncId,
     box_number: FuncId,
+    box_boolean: FuncId,
     box_null: FuncId,
     box_undefined: FuncId,
+    to_int32: FuncId,
+    rem: FuncId,
+    pow: FuncId,
+    bit_and: FuncId,
+    bit_or: FuncId,
+    bit_xor: FuncId,
+    shl: FuncId,
+    shr: FuncId,
+    ushr: FuncId,
+    set_register: FuncId,
     deopt: FuncId,
     next_chunk_id: u32,
     compiled: HashMap<u32, JitCode>,
@@ -305,8 +277,20 @@ impl JitCompiler {
             helper_fns::jit_helper_check_entry as *const () as *const u8,
         );
         builder.symbol(
+            symbols::CHECK_ENTRY_PARAMS,
+            helper_fns::jit_helper_check_entry_params as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::PARAM_NUMBER,
+            helper_fns::jit_helper_param_number as *const () as *const u8,
+        );
+        builder.symbol(
             symbols::BOX_NUMBER,
             helper_fns::jit_helper_box_number as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::BOX_BOOLEAN,
+            helper_fns::jit_helper_box_boolean as *const () as *const u8,
         );
         builder.symbol(
             symbols::BOX_NULL,
@@ -317,12 +301,52 @@ impl JitCompiler {
             helper_fns::jit_helper_box_undefined as *const () as *const u8,
         );
         builder.symbol(
+            symbols::TO_INT32,
+            helper_fns::jit_helper_to_int32 as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::REM,
+            helper_fns::jit_helper_rem as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::POW,
+            helper_fns::jit_helper_pow as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::BIT_AND,
+            helper_fns::jit_helper_bit_and as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::BIT_OR,
+            helper_fns::jit_helper_bit_or as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::BIT_XOR,
+            helper_fns::jit_helper_bit_xor as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::SHL,
+            helper_fns::jit_helper_shl as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::SHR,
+            helper_fns::jit_helper_shr as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::USHR,
+            helper_fns::jit_helper_ushr as *const () as *const u8,
+        );
+        builder.symbol(
+            symbols::SET_REGISTER,
+            helper_fns::jit_helper_set_register as *const () as *const u8,
+        );
+        builder.symbol(
             symbols::DEOPT,
             crate::jit::deopt::jit_deopt as *const () as *const u8,
         );
         let mut module = JITModule::new(builder);
 
-        // The five helper imports share the module-wide declaration table.
+        // Helper imports share the module-wide declaration table.
         let pointer = module.target_config().pointer_type();
 
         let mut check_entry_sig = module.make_signature();
@@ -333,11 +357,39 @@ impl JitCompiler {
             .declare_function(symbols::CHECK_ENTRY, Linkage::Import, &check_entry_sig)
             .map_err(|error| JitCompileError::Module(error.to_string()))?;
 
+        let mut check_params_sig = module.make_signature();
+        check_params_sig.params.push(AbiParam::new(pointer));
+        check_params_sig.params.push(AbiParam::new(pointer));
+        check_params_sig.params.push(AbiParam::new(pointer));
+        check_params_sig.returns.push(AbiParam::new(types::I32));
+        let check_entry_params = module
+            .declare_function(
+                symbols::CHECK_ENTRY_PARAMS,
+                Linkage::Import,
+                &check_params_sig,
+            )
+            .map_err(|error| JitCompileError::Module(error.to_string()))?;
+
+        let mut param_number_sig = module.make_signature();
+        param_number_sig.params.push(AbiParam::new(pointer));
+        param_number_sig.params.push(AbiParam::new(pointer));
+        param_number_sig.returns.push(AbiParam::new(types::F64));
+        let param_number = module
+            .declare_function(symbols::PARAM_NUMBER, Linkage::Import, &param_number_sig)
+            .map_err(|error| JitCompileError::Module(error.to_string()))?;
+
         let mut box_number_sig = module.make_signature();
         box_number_sig.params.push(AbiParam::new(pointer));
         box_number_sig.params.push(AbiParam::new(types::F64));
         let box_number = module
             .declare_function(symbols::BOX_NUMBER, Linkage::Import, &box_number_sig)
+            .map_err(|error| JitCompileError::Module(error.to_string()))?;
+
+        let mut box_boolean_sig = module.make_signature();
+        box_boolean_sig.params.push(AbiParam::new(pointer));
+        box_boolean_sig.params.push(AbiParam::new(types::I32));
+        let box_boolean = module
+            .declare_function(symbols::BOX_BOOLEAN, Linkage::Import, &box_boolean_sig)
             .map_err(|error| JitCompileError::Module(error.to_string()))?;
 
         let mut box_value_sig = module.make_signature();
@@ -347,6 +399,35 @@ impl JitCompiler {
             .map_err(|error| JitCompileError::Module(error.to_string()))?;
         let box_undefined = module
             .declare_function(symbols::BOX_UNDEFINED, Linkage::Import, &box_value_sig)
+            .map_err(|error| JitCompileError::Module(error.to_string()))?;
+
+        let mut to_int32_sig = module.make_signature();
+        to_int32_sig.params.push(AbiParam::new(types::F64));
+        to_int32_sig.returns.push(AbiParam::new(types::I32));
+        let to_int32 = module
+            .declare_function(symbols::TO_INT32, Linkage::Import, &to_int32_sig)
+            .map_err(|error| JitCompileError::Module(error.to_string()))?;
+
+        let mut binary_helper_sig = module.make_signature();
+        binary_helper_sig.params.push(AbiParam::new(types::F64));
+        binary_helper_sig.params.push(AbiParam::new(types::F64));
+        binary_helper_sig.returns.push(AbiParam::new(types::F64));
+        let rem = declare_binary_helper(&mut module, symbols::REM, &binary_helper_sig)?;
+        let pow = declare_binary_helper(&mut module, symbols::POW, &binary_helper_sig)?;
+        let bit_and = declare_binary_helper(&mut module, symbols::BIT_AND, &binary_helper_sig)?;
+        let bit_or = declare_binary_helper(&mut module, symbols::BIT_OR, &binary_helper_sig)?;
+        let bit_xor = declare_binary_helper(&mut module, symbols::BIT_XOR, &binary_helper_sig)?;
+        let shl = declare_binary_helper(&mut module, symbols::SHL, &binary_helper_sig)?;
+        let shr = declare_binary_helper(&mut module, symbols::SHR, &binary_helper_sig)?;
+        let ushr = declare_binary_helper(&mut module, symbols::USHR, &binary_helper_sig)?;
+
+        let mut set_register_sig = module.make_signature();
+        set_register_sig.params.push(AbiParam::new(pointer));
+        set_register_sig.params.push(AbiParam::new(pointer));
+        set_register_sig.params.push(AbiParam::new(types::F64));
+        set_register_sig.params.push(AbiParam::new(types::I32));
+        let set_register = module
+            .declare_function(symbols::SET_REGISTER, Linkage::Import, &set_register_sig)
             .map_err(|error| JitCompileError::Module(error.to_string()))?;
 
         let mut deopt_sig = module.make_signature();
@@ -362,9 +443,22 @@ impl JitCompiler {
             ctx: Context::new(),
             func_ctx: FunctionBuilderContext::new(),
             check_entry,
+            check_entry_params,
+            param_number,
             box_number,
+            box_boolean,
             box_null,
             box_undefined,
+            to_int32,
+            rem,
+            pow,
+            bit_and,
+            bit_or,
+            bit_xor,
+            shl,
+            shr,
+            ushr,
+            set_register,
             deopt,
             next_chunk_id: 0,
             compiled: HashMap::new(),
@@ -375,11 +469,8 @@ impl JitCompiler {
     /// native code and return its handle. The entry pointer stays valid until
     /// the compiler is dropped.
     pub fn compile_chunk(&mut self, chunk: &Chunk) -> Result<JitCode, JitCompileError> {
-        if !chunk_shape_supported(chunk) {
-            return Err(JitCompileError::UnsupportedChunkShape(
-                "chunk is outside the Tier-1 numeric straight-line subset",
-            ));
-        }
+        cfg::structural_ok(chunk).map_err(JitCompileError::UnsupportedChunkShape)?;
+        let analysis = cfg::analyze(chunk).map_err(JitCompileError::UnsupportedChunkShape)?;
         let register_count = usize::try_from(chunk.registers)
             .map_err(|_| JitCompileError::UnsupportedChunkShape("register count overflow"))?;
         let chunk_id = self.next_chunk_id;
@@ -388,6 +479,25 @@ impl JitCompiler {
             .checked_add(1)
             .ok_or(JitCompileError::UnsupportedChunkShape("chunk id overflow"))?;
 
+        let result = self.compile_chunk_inner(chunk, &analysis, register_count, chunk_id);
+        if result.is_err() {
+            // Reset the Cranelift scratch state so a failed compilation cannot
+            // leak partial IR into the next one.
+            self.ctx.clear();
+            self.func_ctx = FunctionBuilderContext::new();
+        }
+        let code = result?;
+        self.compiled.insert(chunk_id, code);
+        Ok(code)
+    }
+
+    fn compile_chunk_inner(
+        &mut self,
+        chunk: &Chunk,
+        analysis: &Analysis,
+        register_count: usize,
+        chunk_id: u32,
+    ) -> Result<JitCode, JitCompileError> {
         // Signature: extern "C" fn(*const Value, usize, *mut Value) -> i32.
         let pointer_type = self.module.target_config().pointer_type();
         let mut signature = self.module.make_signature();
@@ -408,214 +518,35 @@ impl JitCompiler {
         // Helper references are declared against `self.ctx.func` before the
         // `FunctionBuilder` takes the borrow, so no later code needs a second
         // borrow of the module.
-        let check_ref = self
-            .module
-            .declare_func_in_func(self.check_entry, &mut self.ctx.func);
-        let box_number_ref = self
-            .module
-            .declare_func_in_func(self.box_number, &mut self.ctx.func);
-        let box_null_ref = self
-            .module
-            .declare_func_in_func(self.box_null, &mut self.ctx.func);
-        let box_undefined_ref = self
-            .module
-            .declare_func_in_func(self.box_undefined, &mut self.ctx.func);
-        let deopt_ref = self
-            .module
-            .declare_func_in_func(self.deopt, &mut self.ctx.func);
+        let refs = HelperRefs {
+            check_entry: self.declare_helper_ref(self.check_entry),
+            check_entry_params: self.declare_helper_ref(self.check_entry_params),
+            param_number: self.declare_helper_ref(self.param_number),
+            box_number: self.declare_helper_ref(self.box_number),
+            box_boolean: self.declare_helper_ref(self.box_boolean),
+            box_null: self.declare_helper_ref(self.box_null),
+            box_undefined: self.declare_helper_ref(self.box_undefined),
+            to_int32: self.declare_helper_ref(self.to_int32),
+            rem: self.declare_helper_ref(self.rem),
+            pow: self.declare_helper_ref(self.pow),
+            bit_and: self.declare_helper_ref(self.bit_and),
+            bit_or: self.declare_helper_ref(self.bit_or),
+            bit_xor: self.declare_helper_ref(self.bit_xor),
+            shl: self.declare_helper_ref(self.shl),
+            shr: self.declare_helper_ref(self.shr),
+            ushr: self.declare_helper_ref(self.ushr),
+            set_register: self.declare_helper_ref(self.set_register),
+            deopt: self.declare_helper_ref(self.deopt),
+        };
         let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.func_ctx);
-
-        let entry_block = builder.create_block();
-        builder.switch_to_block(entry_block);
-        builder.append_block_params_for_function_params(entry_block);
-        let registers_param = builder.block_params(entry_block)[0];
-        let count_param = builder.block_params(entry_block)[1];
-        let out_param = builder.block_params(entry_block)[2];
-
-        // One CLIF variable per bytecode register, initialised to the
-        // fresh-frame placeholder (`undefined` → NaN).
-        let mut value_vars: Vec<Variable> = Vec::with_capacity(register_count);
-        let initial_value = builder.ins().f64const(RegKind::Undefined.placeholder());
-        for _ in 0..register_count {
-            let value = builder.declare_var(types::F64);
-            builder.def_var(value, initial_value);
-            value_vars.push(value);
-        }
-
-        let body_block = builder.create_block();
-        let entry_deopt_block = builder.create_block();
-        let fallthrough_deopt_block = builder.create_block();
-
-        // Entry invariant guard: the frame must be fresh (every register
-        // `undefined`). A failed guard deopts with resume pc 0 — sound because
-        // native code has not modified any state at this point.
-        let check_call = builder
-            .ins()
-            .call(check_ref, &[registers_param, count_param]);
-        let check_status = builder.inst_results(check_call)[0];
-        let zero32 = builder.ins().iconst(types::I32, 0);
-        let entry_ok = builder.ins().icmp(IntCC::Equal, check_status, zero32);
-        builder
-            .ins()
-            .brif(entry_ok, body_block, &[], entry_deopt_block, &[]);
-
-        // Body: translate the straight-line instruction sequence.
-        builder.switch_to_block(body_block);
-        let mut env: RegEnv = HashMap::new();
-        let mut terminated = false;
-        for instruction in &chunk.instructions {
-            if terminated {
-                // Bytecode after an unconditional `Return` is dead; the
-                // interpreter never reaches it either.
-                break;
-            }
-            match instruction {
-                Instruction::Const { dst, constant } => {
-                    let slot = checked_slot(*dst, register_count)?;
-                    // `Const` names a constant-pool entry; the shape check has
-                    // already certified the pool entry is numeric-ish.
-                    let constant_value = chunk
-                        .constants
-                        .get(usize::try_from(*constant).unwrap_or(usize::MAX))
-                        .ok_or(JitCompileError::UnsupportedChunkShape(
-                            "constant index out of range",
-                        ))?;
-                    let (kind, number) = match constant_value {
-                        Constant::Number(number) => (RegKind::Number, *number),
-                        Constant::Boolean(flag) => (RegKind::Number, if *flag { 1.0 } else { 0.0 }),
-                        Constant::Null => (RegKind::Null, 0.0),
-                        Constant::Undefined => (RegKind::Undefined, f64::NAN),
-                        Constant::String(_) | Constant::BigInt(_) => {
-                            return Err(JitCompileError::UnsupportedChunkShape(
-                                "non-numeric Const requires interpreter fallback",
-                            ));
-                        }
-                    };
-                    let value = builder.ins().f64const(number);
-                    builder.def_var(value_vars[slot], value);
-                    env.insert(*dst, kind);
-                }
-                Instruction::Move { dst, src } | Instruction::LoadReg { dst, slot: src } => {
-                    let dst_slot = checked_slot(*dst, register_count)?;
-                    let src_slot = checked_slot(*src, register_count)?;
-                    let value = builder.use_var(value_vars[src_slot]);
-                    builder.def_var(value_vars[dst_slot], value);
-                    env.insert(*dst, kind_of(&env, *src));
-                }
-                Instruction::Pop { src } => {
-                    let slot = checked_slot(*src, register_count)?;
-                    let value = builder.ins().f64const(RegKind::Undefined.placeholder());
-                    builder.def_var(value_vars[slot], value);
-                    env.insert(*src, RegKind::Undefined);
-                }
-                Instruction::Binary { dst, op, lhs, rhs } => {
-                    let dst_slot = checked_slot(*dst, register_count)?;
-                    let lhs_slot = checked_slot(*lhs, register_count)?;
-                    let rhs_slot = checked_slot(*rhs, register_count)?;
-                    let left = builder.use_var(value_vars[lhs_slot]);
-                    let right = builder.use_var(value_vars[rhs_slot]);
-                    let result = match op {
-                        BinaryOp::Sub => builder.ins().fsub(left, right),
-                        BinaryOp::Mul => builder.ins().fmul(left, right),
-                        BinaryOp::Div => builder.ins().fdiv(left, right),
-                        _ => {
-                            return Err(JitCompileError::UnsupportedChunkShape(
-                                "binary operator outside the numeric fast path",
-                            ));
-                        }
-                    };
-                    builder.def_var(value_vars[dst_slot], result);
-                    env.insert(*dst, RegKind::Number);
-                }
-                Instruction::Unary { dst, op, src } => {
-                    let dst_slot = checked_slot(*dst, register_count)?;
-                    match op {
-                        UnaryOp::Void => {
-                            let value = builder.ins().f64const(RegKind::Undefined.placeholder());
-                            builder.def_var(value_vars[dst_slot], value);
-                            env.insert(*dst, RegKind::Undefined);
-                        }
-                        UnaryOp::Plus | UnaryOp::Minus => {
-                            let src_slot = checked_slot(*src, register_count)?;
-                            let operand = builder.use_var(value_vars[src_slot]);
-                            let result = if op == &UnaryOp::Plus {
-                                // The placeholder is already `ToNumber(value)`,
-                                // and ToNumber is idempotent on numbers.
-                                operand
-                            } else {
-                                // `fneg` (not `fsub(0, x)`) so `-0` keeps its
-                                // sign, matching ECMAScript unary minus.
-                                builder.ins().fneg(operand)
-                            };
-                            builder.def_var(value_vars[dst_slot], result);
-                            env.insert(*dst, RegKind::Number);
-                        }
-                        UnaryOp::Not | UnaryOp::BitNot | UnaryOp::TypeOf => {
-                            return Err(JitCompileError::UnsupportedChunkShape(
-                                "unary operator outside the numeric fast path",
-                            ));
-                        }
-                    }
-                }
-                Instruction::Return { src } => {
-                    let slot = checked_slot(*src, register_count)?;
-                    let kind = kind_of(&env, *src);
-                    let operand = if kind == RegKind::Number {
-                        Some(builder.use_var(value_vars[slot]))
-                    } else {
-                        None
-                    };
-                    emit_box_return(
-                        &mut builder,
-                        out_param,
-                        operand,
-                        kind,
-                        box_number_ref,
-                        box_null_ref,
-                        box_undefined_ref,
-                    );
-                    terminated = true;
-                }
-                Instruction::ReturnUndefined => {
-                    emit_box_return(
-                        &mut builder,
-                        out_param,
-                        None,
-                        RegKind::Undefined,
-                        box_number_ref,
-                        box_null_ref,
-                        box_undefined_ref,
-                    );
-                    terminated = true;
-                }
-                _ => {
-                    return Err(JitCompileError::UnsupportedChunkShape(
-                        "instruction outside the Tier-1 subset",
-                    ));
-                }
-            }
-        }
-        if !terminated {
-            // A chunk that falls out of its instruction stream makes the
-            // interpreter report an out-of-range pc; the deopt below resumes
-            // exactly there so that behaviour is reproduced unchanged.
-            builder.ins().jump(fallthrough_deopt_block, &[]);
-        }
-
-        // Entry-guard deopt: nothing executed, resume at pc 0.
-        builder.switch_to_block(entry_deopt_block);
-        emit_deopt_return(&mut builder, deopt_ref, DeoptReason::EntryInvariant, 0);
-
-        // Fall-through deopt: resume past the last instruction.
-        builder.switch_to_block(fallthrough_deopt_block);
-        let resume_pc = i32::try_from(chunk.instructions.len()).unwrap_or(i32::MAX);
-        emit_deopt_return(
+        build_function(
             &mut builder,
-            deopt_ref,
-            DeoptReason::UnsupportedInstruction,
-            resume_pc,
-        );
-
+            chunk,
+            analysis,
+            &refs,
+            pointer_type,
+            register_count,
+        )?;
         builder.seal_all_blocks();
         builder.finalize();
 
@@ -652,13 +583,15 @@ impl JitCompiler {
         let entry = self.module.get_finalized_function(func_id) as usize;
         self.module.clear_context(&mut self.ctx);
 
-        let code = JitCode {
+        Ok(JitCode {
             entry,
             register_count,
             chunk_id,
-        };
-        self.compiled.insert(chunk_id, code);
-        Ok(code)
+        })
+    }
+
+    fn declare_helper_ref(&mut self, helper: FuncId) -> FuncRef {
+        self.module.declare_func_in_func(helper, &mut self.ctx.func)
     }
 
     /// Number of chunks compiled so far.
@@ -667,40 +600,646 @@ impl JitCompiler {
     }
 }
 
-fn checked_slot(register: u32, register_count: usize) -> Result<usize, JitCompileError> {
-    let slot =
-        usize::try_from(register).map_err(|_| JitCompileError::RegisterOutOfRange { register })?;
-    if slot >= register_count {
-        return Err(JitCompileError::RegisterOutOfRange { register });
-    }
-    Ok(slot)
+fn declare_binary_helper(
+    module: &mut JITModule,
+    name: &str,
+    signature: &cranelift_codegen::ir::Signature,
+) -> Result<FuncId, JitCompileError> {
+    module
+        .declare_function(name, Linkage::Import, signature)
+        .map_err(|error| JitCompileError::Module(error.to_string()))
 }
 
-/// Emit the boxing helper call for `kind`, then `return 0` (success).
-fn emit_box_return(
+/// In-function references to every imported helper, resolved once per
+/// compiled function before the [`FunctionBuilder`] takes its borrow.
+struct HelperRefs {
+    check_entry: FuncRef,
+    check_entry_params: FuncRef,
+    param_number: FuncRef,
+    box_number: FuncRef,
+    box_boolean: FuncRef,
+    box_null: FuncRef,
+    box_undefined: FuncRef,
+    to_int32: FuncRef,
+    rem: FuncRef,
+    pow: FuncRef,
+    bit_and: FuncRef,
+    bit_or: FuncRef,
+    bit_xor: FuncRef,
+    shl: FuncRef,
+    shr: FuncRef,
+    ushr: FuncRef,
+    set_register: FuncRef,
+    deopt: FuncRef,
+}
+
+/// Lowers the whole chunk body: entry parameter loads + guard, one CLIF block
+/// per reachable bytecode block, deopt flushes, and the fall-through deopt.
+fn build_function(
     builder: &mut FunctionBuilder<'_>,
-    out_param: cranelift_codegen::ir::Value,
-    number_value: Option<cranelift_codegen::ir::Value>,
+    chunk: &Chunk,
+    analysis: &Analysis,
+    refs: &HelperRefs,
+    pointer_type: types::Type,
+    register_count: usize,
+) -> Result<(), JitCompileError> {
+    let n = chunk.instructions.len();
+    let entry_block = builder.create_block();
+    builder.switch_to_block(entry_block);
+    builder.append_block_params_for_function_params(entry_block);
+    let registers_param = builder.block_params(entry_block)[0];
+    let count_param = builder.block_params(entry_block)[1];
+    let out_param = builder.block_params(entry_block)[2];
+
+    // One CLIF variable per bytecode register; the fresh-frame placeholder
+    // (`undefined` → NaN) is defined in the entry block, which dominates every
+    // reachable block.
+    let undefined_placeholder = builder.ins().f64const(RegKind::Undefined.placeholder());
+    let mut vars: Vec<Variable> = Vec::with_capacity(register_count);
+    for _ in 0..register_count {
+        let var = builder.declare_var(types::F64);
+        builder.def_var(var, undefined_placeholder);
+        vars.push(var);
+    }
+
+    if analysis.blocks.is_empty() {
+        // An empty instruction stream: the interpreter reports an out-of-range
+        // pc; the deopt with resume pc 0 reproduces that error path.
+        let empty_deopt = builder.create_block();
+        builder.ins().jump(empty_deopt, &[]);
+        builder.switch_to_block(empty_deopt);
+        emit_deopt_return(builder, refs.deopt, DeoptReason::UnsupportedInstruction, 0);
+        return Ok(());
+    }
+
+    // Parameter registers: read the Number values the entry guard certifies.
+    for index in 0..chunk.parameters as usize {
+        let slot = builder.ins().iconst(pointer_type, index as i64);
+        let call = builder
+            .ins()
+            .call(refs.param_number, &[registers_param, slot]);
+        let value = builder.inst_results(call)[0];
+        builder.def_var(vars[index], value);
+    }
+
+    let mut clif_blocks: Vec<Block> = Vec::with_capacity(analysis.blocks.len());
+    for _ in 0..analysis.blocks.len() {
+        clif_blocks.push(builder.create_block());
+    }
+    let entry_deopt_block = builder.create_block();
+    let fallthrough_deopt_block = builder.create_block();
+
+    // Entry invariant guard: parameters are Numbers and every other register
+    // is Undefined (fresh frame). A failed guard deopts with resume pc 0 —
+    // sound because native code has not modified any state at this point, and
+    // the driver rejects the chunk so no retry loop forms.
+    let guard_status = if chunk.parameters == 0 {
+        let call = builder
+            .ins()
+            .call(refs.check_entry, &[registers_param, count_param]);
+        builder.inst_results(call)[0]
+    } else {
+        let params = builder
+            .ins()
+            .iconst(pointer_type, i64::from(chunk.parameters));
+        let call = builder.ins().call(
+            refs.check_entry_params,
+            &[registers_param, count_param, params],
+        );
+        builder.inst_results(call)[0]
+    };
+    let zero_i32 = builder.ins().iconst(types::I32, 0);
+    let guard_ok = builder.ins().icmp(IntCC::Equal, guard_status, zero_i32);
+    let first_block = clif_blocks[0];
+    builder
+        .ins()
+        .brif(guard_ok, first_block, &[], entry_deopt_block, &[]);
+
+    builder.switch_to_block(entry_deopt_block);
+    emit_deopt_return(builder, refs.deopt, DeoptReason::EntryInvariant, 0);
+
+    for (block_index, block) in analysis.blocks.iter().enumerate() {
+        builder.switch_to_block(clif_blocks[block_index]);
+        let mut terminated = false;
+        for pc in block.start..block.end {
+            let instruction = &chunk.instructions[pc];
+            if analysis.action[pc] == StepAction::Deopt {
+                emit_flush(
+                    builder,
+                    analysis,
+                    pc,
+                    refs,
+                    registers_param,
+                    pointer_type,
+                    &vars,
+                );
+                emit_deopt_return(
+                    builder,
+                    refs.deopt,
+                    DeoptReason::UnsupportedInstruction,
+                    i32::try_from(pc).unwrap_or(i32::MAX),
+                );
+                terminated = true;
+                break;
+            }
+            lower_native(
+                builder,
+                chunk,
+                analysis,
+                pc,
+                instruction,
+                refs,
+                out_param,
+                &vars,
+                &clif_blocks,
+                fallthrough_deopt_block,
+            )?;
+            if matches!(
+                instruction,
+                Instruction::Jump { .. }
+                    | Instruction::JumpIfFalse { .. }
+                    | Instruction::JumpIfTrue { .. }
+                    | Instruction::Return { .. }
+                    | Instruction::ReturnUndefined
+            ) {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated {
+            if block.end < n {
+                let next_index = analysis.block_of[block.end];
+                if next_index == usize::MAX {
+                    return Err(JitCompileError::UnsupportedChunkShape(
+                        "fall-through leads to an unanalyzed block",
+                    ));
+                }
+                builder.ins().jump(clif_blocks[next_index], &[]);
+            } else {
+                // Falling out of the instruction stream: the interpreter
+                // reports an out-of-range pc; resume exactly there.
+                builder.ins().jump(fallthrough_deopt_block, &[]);
+            }
+        }
+    }
+
+    builder.switch_to_block(fallthrough_deopt_block);
+    let resume_pc = i32::try_from(n).unwrap_or(i32::MAX);
+    emit_deopt_return(
+        builder,
+        refs.deopt,
+        DeoptReason::UnsupportedInstruction,
+        resume_pc,
+    );
+    Ok(())
+}
+
+/// Static strict-equality class of a flushable kind. `Null` and `Undefined`
+/// are distinct classes: their placeholders (`0.0` vs `NaN`) must never be
+/// compared through `fcmp` against a different class (e.g. `null === 0` is
+/// false even though both placeholders read `0.0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrictClass {
+    Number,
+    Boolean,
+    Null,
+    Undefined,
+}
+
+fn strict_class(kind: RegKind) -> StrictClass {
+    match kind {
+        RegKind::Number => StrictClass::Number,
+        RegKind::Boolean => StrictClass::Boolean,
+        RegKind::Null => StrictClass::Null,
+        RegKind::Undefined => StrictClass::Undefined,
+        // cfg classifies any non-numeric-like strict-equality operand as a
+        // deopt point, so `strict_class` is never queried for those kinds.
+        RegKind::Unknown | RegKind::TypeOfTag(_) | RegKind::StringConst(_) => {
+            unreachable!("strict_class is only queried for numeric-like kinds")
+        }
+    }
+}
+
+fn bool_placeholder(builder: &mut FunctionBuilder<'_>, flag: bool) -> Value {
+    builder.ins().f64const(if flag { 1.0 } else { 0.0 })
+}
+
+/// Lowers one `Native`-classified instruction at `pc`.
+#[allow(clippy::too_many_arguments)]
+fn lower_native(
+    builder: &mut FunctionBuilder<'_>,
+    chunk: &Chunk,
+    analysis: &Analysis,
+    pc: usize,
+    instruction: &Instruction,
+    refs: &HelperRefs,
+    out_param: Value,
+    vars: &[Variable],
+    clif_blocks: &[Block],
+    fallthrough_deopt_block: Block,
+) -> Result<(), JitCompileError> {
+    let env = &analysis.env_at[pc];
+    match instruction {
+        Instruction::Const { dst, constant } => {
+            let value = match chunk.constants.get(*constant as usize) {
+                Some(Constant::Number(number)) => builder.ins().f64const(*number),
+                Some(Constant::Boolean(flag)) => {
+                    builder.ins().f64const(if *flag { 1.0 } else { 0.0 })
+                }
+                Some(Constant::Null) => builder.ins().f64const(0.0),
+                Some(Constant::Undefined) => builder.ins().f64const(f64::NAN),
+                Some(Constant::String(_)) => builder.ins().f64const(0.0),
+                Some(Constant::BigInt(_)) | None => {
+                    return Err(JitCompileError::UnsupportedChunkShape(
+                        "constant outside the native set",
+                    ));
+                }
+            };
+            builder.def_var(vars[*dst as usize], value);
+            Ok(())
+        }
+        Instruction::LoadReg { dst, slot } | Instruction::Move { dst, src: slot } => {
+            let value = builder.use_var(vars[*slot as usize]);
+            builder.def_var(vars[*dst as usize], value);
+            Ok(())
+        }
+        Instruction::StoreReg { slot, src } => {
+            let value = builder.use_var(vars[*src as usize]);
+            builder.def_var(vars[*slot as usize], value);
+            Ok(())
+        }
+        Instruction::Pop { src } => {
+            let value = builder.ins().f64const(RegKind::Undefined.placeholder());
+            builder.def_var(vars[*src as usize], value);
+            Ok(())
+        }
+        Instruction::Binary { dst, op, lhs, rhs } => {
+            let left = builder.use_var(vars[*lhs as usize]);
+            let right = builder.use_var(vars[*rhs as usize]);
+            let left_kind = env[*lhs as usize];
+            let right_kind = env[*rhs as usize];
+            let result =
+                lower_binary(builder, chunk, op, left_kind, right_kind, left, right, refs)?;
+            builder.def_var(vars[*dst as usize], result);
+            Ok(())
+        }
+        Instruction::Unary { dst, op, src } => {
+            let operand = builder.use_var(vars[*src as usize]);
+            let kind = env[*src as usize];
+            let result = lower_unary(builder, chunk, op, kind, operand, refs)?;
+            builder.def_var(vars[*dst as usize], result);
+            Ok(())
+        }
+        Instruction::Jump { target } => {
+            let target = branch_block(analysis, clif_blocks, *target as usize)?;
+            builder.ins().jump(target, &[]);
+            Ok(())
+        }
+        Instruction::JumpIfFalse { condition, target }
+        | Instruction::JumpIfTrue { condition, target } => {
+            let truthy_target = matches!(instruction, Instruction::JumpIfTrue { .. });
+            let condition_value = builder.use_var(vars[*condition as usize]);
+            let kind = env[*condition as usize];
+            let taken = branch_block(analysis, clif_blocks, *target as usize)?;
+            // The fall-through edge continues at the next instruction, or off
+            // the end of the stream (reproducing the interpreter's
+            // out-of-range-pc error through the fall-through deopt).
+            let fallthrough = if pc + 1 < chunk.instructions.len() {
+                branch_block(analysis, clif_blocks, pc + 1)?
+            } else {
+                fallthrough_deopt_block
+            };
+            match kind {
+                RegKind::Number | RegKind::Boolean => {
+                    let zero = builder.ins().f64const(0.0);
+                    let truthy =
+                        builder
+                            .ins()
+                            .fcmp(FloatCC::OrderedNotEqual, condition_value, zero);
+                    if truthy_target {
+                        builder.ins().brif(truthy, taken, &[], fallthrough, &[]);
+                    } else {
+                        builder.ins().brif(truthy, fallthrough, &[], taken, &[]);
+                    }
+                }
+                RegKind::Null | RegKind::Undefined => {
+                    // `null` and `undefined` are falsy: JumpIfFalse always
+                    // takes the target, JumpIfTrue always falls through.
+                    if truthy_target {
+                        builder.ins().jump(fallthrough, &[]);
+                    } else {
+                        builder.ins().jump(taken, &[]);
+                    }
+                }
+                _ => {
+                    return Err(JitCompileError::UnsupportedChunkShape(
+                        "non-flushable branch condition",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Instruction::Return { src } => {
+            let kind = env[*src as usize];
+            let value = builder.use_var(vars[*src as usize]);
+            emit_boxed_return(builder, kind, Some(value), out_param, refs);
+            Ok(())
+        }
+        Instruction::ReturnUndefined => {
+            emit_boxed_return(builder, RegKind::Undefined, None, out_param, refs);
+            Ok(())
+        }
+        _ => Err(JitCompileError::UnsupportedChunkShape(
+            "instruction outside the native set",
+        )),
+    }
+}
+
+/// Returns the CLIF block of bytecode block `pc` belongs to.
+fn branch_block(
+    analysis: &Analysis,
+    clif_blocks: &[Block],
+    pc: usize,
+) -> Result<Block, JitCompileError> {
+    let index =
+        analysis
+            .block_of
+            .get(pc)
+            .copied()
+            .ok_or(JitCompileError::UnsupportedChunkShape(
+                "branch target out of range",
+            ))?;
+    if index == usize::MAX {
+        return Err(JitCompileError::UnsupportedChunkShape(
+            "branch target outside analyzed blocks",
+        ));
+    }
+    Ok(clif_blocks[index])
+}
+
+/// Lowers a `Native`-classified `Binary` operation to its placeholder result.
+#[allow(clippy::too_many_arguments)]
+fn lower_binary(
+    builder: &mut FunctionBuilder<'_>,
+    chunk: &Chunk,
+    op: &BinaryOp,
+    left_kind: RegKind,
+    right_kind: RegKind,
+    left: Value,
+    right: Value,
+    refs: &HelperRefs,
+) -> Result<Value, JitCompileError> {
+    if left_kind.is_numeric_like() && right_kind.is_numeric_like() {
+        return match op {
+            BinaryOp::Add => Ok(builder.ins().fadd(left, right)),
+            BinaryOp::Sub => Ok(builder.ins().fsub(left, right)),
+            BinaryOp::Mul => Ok(builder.ins().fmul(left, right)),
+            BinaryOp::Div => Ok(builder.ins().fdiv(left, right)),
+            BinaryOp::Rem => Ok(call_binary_helper(builder, refs.rem, left, right)),
+            BinaryOp::Pow => Ok(call_binary_helper(builder, refs.pow, left, right)),
+            BinaryOp::BitAnd => Ok(call_binary_helper(builder, refs.bit_and, left, right)),
+            BinaryOp::BitOr => Ok(call_binary_helper(builder, refs.bit_or, left, right)),
+            BinaryOp::BitXor => Ok(call_binary_helper(builder, refs.bit_xor, left, right)),
+            BinaryOp::Shl => Ok(call_binary_helper(builder, refs.shl, left, right)),
+            BinaryOp::Shr => Ok(call_binary_helper(builder, refs.shr, left, right)),
+            BinaryOp::UShr => Ok(call_binary_helper(builder, refs.ushr, left, right)),
+            BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
+                let code = match op {
+                    BinaryOp::Less => FloatCC::LessThan,
+                    BinaryOp::LessEq => FloatCC::LessThanOrEqual,
+                    BinaryOp::Greater => FloatCC::GreaterThan,
+                    BinaryOp::GreaterEq => FloatCC::GreaterThanOrEqual,
+                    _ => unreachable!("numeric comparison arm only"),
+                };
+                let condition = builder.ins().fcmp(code, left, right);
+                Ok(select_bool(builder, condition))
+            }
+            BinaryOp::StrictEq | BinaryOp::StrictNe => {
+                let want_equal = matches!(op, BinaryOp::StrictEq);
+                let left_class = strict_class(left_kind);
+                if left_class != strict_class(right_kind) {
+                    return Ok(bool_placeholder(builder, !want_equal));
+                }
+                match left_class {
+                    StrictClass::Null | StrictClass::Undefined => {
+                        Ok(bool_placeholder(builder, want_equal))
+                    }
+                    StrictClass::Number | StrictClass::Boolean => {
+                        // `StrictNe` uses `FloatCC::NotEqual` (UN|LT|GT), the
+                        // exact complement of `Equal` (EQ), so NaN compares
+                        // unequal to everything, as in ECMAScript.
+                        let code = if want_equal {
+                            FloatCC::Equal
+                        } else {
+                            FloatCC::NotEqual
+                        };
+                        let condition = builder.ins().fcmp(code, left, right);
+                        Ok(select_bool(builder, condition))
+                    }
+                }
+            }
+            BinaryOp::Equal | BinaryOp::NotEqual => Err(JitCompileError::UnsupportedChunkShape(
+                "abstract equality outside native set",
+            )),
+        };
+    }
+
+    // Non-numeric operands: cfg only classifies StrictEq/StrictNe over
+    // `TypeOfTag`/`StringConst` combinations as native.
+    match (&left_kind, &right_kind) {
+        (RegKind::TypeOfTag(tag), RegKind::StringConst(index))
+        | (RegKind::StringConst(index), RegKind::TypeOfTag(tag)) => {
+            let equal = cfg::type_of_tag_equals_string(chunk, *tag, *index).ok_or(
+                JitCompileError::UnsupportedChunkShape(
+                    "type-of comparison constant is not a string",
+                ),
+            )?;
+            let result = match op {
+                BinaryOp::StrictEq => equal,
+                BinaryOp::StrictNe => !equal,
+                _ => {
+                    return Err(JitCompileError::UnsupportedChunkShape(
+                        "non-numeric operator outside native set",
+                    ));
+                }
+            };
+            Ok(bool_placeholder(builder, result))
+        }
+        (RegKind::StringConst(left_index), RegKind::StringConst(right_index)) => {
+            let left_string = match chunk.constants.get(*left_index as usize) {
+                Some(Constant::String(units)) => units,
+                _ => {
+                    return Err(JitCompileError::UnsupportedChunkShape(
+                        "string comparison constant is not a string",
+                    ));
+                }
+            };
+            let right_string = match chunk.constants.get(*right_index as usize) {
+                Some(Constant::String(units)) => units,
+                _ => {
+                    return Err(JitCompileError::UnsupportedChunkShape(
+                        "string comparison constant is not a string",
+                    ));
+                }
+            };
+            let equal = left_string == right_string;
+            let result = match op {
+                BinaryOp::StrictEq => equal,
+                BinaryOp::StrictNe => !equal,
+                _ => {
+                    return Err(JitCompileError::UnsupportedChunkShape(
+                        "non-numeric operator outside native set",
+                    ));
+                }
+            };
+            Ok(bool_placeholder(builder, result))
+        }
+        _ => Err(JitCompileError::UnsupportedChunkShape(
+            "non-numeric operator outside native set",
+        )),
+    }
+}
+
+/// Converts an `i8` condition into the 0/1 `f64` boolean placeholder.
+fn select_bool(builder: &mut FunctionBuilder<'_>, condition: Value) -> Value {
+    let one = builder.ins().f64const(1.0);
+    let zero = builder.ins().f64const(0.0);
+    builder.ins().select(condition, one, zero)
+}
+
+fn call_binary_helper(
+    builder: &mut FunctionBuilder<'_>,
+    helper: FuncRef,
+    left: Value,
+    right: Value,
+) -> Value {
+    let call = builder.ins().call(helper, &[left, right]);
+    builder.inst_results(call)[0]
+}
+
+fn call_int_helper(builder: &mut FunctionBuilder<'_>, helper: FuncRef, value: Value) -> Value {
+    let call = builder.ins().call(helper, &[value]);
+    builder.inst_results(call)[0]
+}
+
+/// Lowers a `Native`-classified `Unary` operation to its placeholder result.
+fn lower_unary(
+    builder: &mut FunctionBuilder<'_>,
+    chunk: &Chunk,
+    op: &UnaryOp,
     kind: RegKind,
-    box_number: cranelift_codegen::ir::FuncRef,
-    box_null: cranelift_codegen::ir::FuncRef,
-    box_undefined: cranelift_codegen::ir::FuncRef,
+    operand: Value,
+    refs: &HelperRefs,
+) -> Result<Value, JitCompileError> {
+    match op {
+        UnaryOp::Plus => {
+            // The placeholder already equals ToNumber(value) for every
+            // numeric-like kind.
+            Ok(operand)
+        }
+        UnaryOp::Minus => Ok(builder.ins().fneg(operand)),
+        UnaryOp::Not => match kind {
+            RegKind::Undefined | RegKind::Null | RegKind::Number | RegKind::Boolean => {
+                let zero = builder.ins().f64const(0.0);
+                let truthy = builder.ins().fcmp(FloatCC::OrderedNotEqual, operand, zero);
+                // `!truthy` is the boolean 0 (false); `!falsy` is 1 (true).
+                let falsy_placeholder = builder.ins().f64const(0.0);
+                let true_placeholder = builder.ins().f64const(1.0);
+                Ok(builder
+                    .ins()
+                    .select(truthy, falsy_placeholder, true_placeholder))
+            }
+            RegKind::StringConst(index) => {
+                let empty = match chunk.constants.get(index as usize) {
+                    Some(Constant::String(units)) => units.is_empty(),
+                    _ => {
+                        return Err(JitCompileError::UnsupportedChunkShape(
+                            "not operand is not a string constant",
+                        ));
+                    }
+                };
+                Ok(bool_placeholder(builder, empty))
+            }
+            // A non-empty `typeof` token string is truthy; the token is never
+            // the empty string.
+            RegKind::TypeOfTag(_) => Ok(bool_placeholder(builder, false)),
+            RegKind::Unknown => Err(JitCompileError::UnsupportedChunkShape(
+                "unknown not operand",
+            )),
+        },
+        UnaryOp::BitNot => {
+            let int = call_int_helper(builder, refs.to_int32, operand);
+            let inverted = builder.ins().bnot(int);
+            Ok(builder.ins().fcvt_from_sint(types::F64, inverted))
+        }
+        UnaryOp::Void => Ok(builder.ins().f64const(f64::NAN)),
+        UnaryOp::TypeOf => Ok(builder.ins().f64const(0.0)),
+    }
+}
+
+/// Emits the ownership-assigning boxing helper call for a `Return` of `kind`,
+/// then `return 0` (success).
+fn emit_boxed_return(
+    builder: &mut FunctionBuilder<'_>,
+    kind: RegKind,
+    value: Option<Value>,
+    out_param: Value,
+    refs: &HelperRefs,
 ) {
     match kind {
         RegKind::Number => {
-            let operand =
-                number_value.expect("a Number-kind return always carries its placeholder value");
-            builder.ins().call(box_number, &[out_param, operand]);
+            let operand = value.unwrap_or_else(|| builder.ins().f64const(f64::NAN));
+            builder.ins().call(refs.box_number, &[out_param, operand]);
+        }
+        RegKind::Boolean => {
+            let operand = value.unwrap_or_else(|| builder.ins().f64const(0.0));
+            let flag = builder.ins().fcvt_to_sint_sat(types::I32, operand);
+            builder.ins().call(refs.box_boolean, &[out_param, flag]);
         }
         RegKind::Null => {
-            builder.ins().call(box_null, &[out_param]);
+            builder.ins().call(refs.box_null, &[out_param]);
         }
         RegKind::Undefined => {
-            builder.ins().call(box_undefined, &[out_param]);
+            builder.ins().call(refs.box_undefined, &[out_param]);
+        }
+        // cfg classifies a Return of a non-flushable kind as a deopt point, so
+        // no native Return can observe these kinds.
+        RegKind::Unknown | RegKind::TypeOfTag(_) | RegKind::StringConst(_) => {
+            unreachable!("native Return never has a non-flushable kind")
         }
     }
     let zero = builder.ins().iconst(types::I32, 0);
     builder.ins().return_(&[zero]);
+}
+
+/// Flushes every register whose static kind is flushable from its CLIF
+/// variable back into the frame's register array before a deopt.
+///
+/// Non-flushable kinds (`Unknown`, `TypeOfTag`, `StringConst`) have no
+/// runtime representation the helper can rebuild; `cfg::analyze` certifies
+/// that none of them is live at a deopt point, so skipping them is sound.
+#[allow(clippy::too_many_arguments)]
+fn emit_flush(
+    builder: &mut FunctionBuilder<'_>,
+    analysis: &Analysis,
+    pc: usize,
+    refs: &HelperRefs,
+    registers_param: Value,
+    pointer_type: types::Type,
+    vars: &[Variable],
+) {
+    for (slot, kind) in analysis.env_at[pc].iter().enumerate() {
+        let Some(tag) = kind.tag_code() else {
+            continue;
+        };
+        let value = builder.use_var(vars[slot]);
+        let slot_value = builder.ins().iconst(pointer_type, slot as i64);
+        let kind_value = builder.ins().iconst(types::I32, i64::from(tag));
+        builder.ins().call(
+            refs.set_register,
+            &[registers_param, slot_value, value, kind_value],
+        );
+    }
 }
 
 /// Emit the helper-call deopt sequence: `jit_deopt(status, resume_pc)` records
@@ -708,7 +1247,7 @@ fn emit_box_return(
 /// the native function's return value.
 fn emit_deopt_return(
     builder: &mut FunctionBuilder<'_>,
-    deopt: cranelift_codegen::ir::FuncRef,
+    deopt: FuncRef,
     reason: DeoptReason,
     resume_pc: i32,
 ) {

@@ -128,6 +128,14 @@ Two baojs-side measurement shapes exist:
   `--oracle-noise-floor-ms` are accepted in both `--bench-oracle` and
   `--bench-wrapped`; `--oracle-startup-reps` must be at least 1 and the
   noise floor must be a finite non-negative number.
+- `--jit-threshold <N>` (optional, u32, valid only with `--bench-wrapped`;
+  rejected in every other mode with `--jit-threshold: require
+  --bench-wrapped`): enables the Tier-1 Cranelift JIT on every startup and
+  measured VM (`Vm::enable_jit(N)`) with promotion threshold `N` entries
+  (e.g. `0` promotes on first entry). If `enable_jit` fails the harness
+  exits with an error (fail-closed, no silent interpreter fallback). The
+  emitted line then carries `"jit_threshold":N`; when the flag is omitted the
+  field is absent and the VM stays interpreter-only.
 - `--bench-wrapped` is mutually exclusive with `--bench`, `--bench-phases`,
   `--soak`, `--test262-root` and `--bench-oracle`.
 - The oracle run of the same workload uses the same `warmup` and
@@ -137,7 +145,7 @@ Two baojs-side measurement shapes exist:
 Invocation:
 
 ```
-baojs-harness --bench-wrapped --cases bench/cases.json \
+baojs-harness --bench-wrapped --cases bench/cases.json [--jit-threshold <N>] \
   --oracle-startup-warmup <K> --oracle-startup-reps <R> \
   --oracle-noise-floor-ms <M> > baojs-bench.jsonl
 baojs-harness --bench-oracle --cases bench/cases.json \
