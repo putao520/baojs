@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -195,6 +196,8 @@ pub(crate) struct Options {
     require_pass: usize,
     bench: bool,
     bench_phases: bool,
+    /// @trace REQ-BAOJS-018 in-process wrapped benchmark mode.
+    pub(crate) bench_wrapped: bool,
     cases: PathBuf,
     /// @trace REQ-PURE-015 leak-soak mode (slice 4a carrier).
     soak: Option<SoakOptions>,
@@ -239,6 +242,7 @@ where
         require_pass: 500,
         bench: false,
         bench_phases: false,
+        bench_wrapped: false,
         cases: default_bench_cases(),
         soak: None,
         bench_oracle: false,
@@ -283,6 +287,7 @@ where
             }
             "--bench" => options.bench = true,
             "--bench-phases" => options.bench_phases = true,
+            "--bench-wrapped" => options.bench_wrapped = true,
             "--soak" => {
                 options.soak = Some(SoakOptions {
                     script: PathBuf::from(arguments.next().ok_or("--soak needs a value")?),
@@ -380,6 +385,9 @@ where
                     "usage: baojs-harness --test262-root <dir> [--list <json>] [--output <jsonl>] [--filter <text>] [--require-pass N]"
                 );
                 println!("       baojs-harness --bench [--cases <json>]");
+                println!(
+                    "       baojs-harness --bench-wrapped [--cases <json>] [--oracle-startup-warmup K] [--oracle-startup-reps R] [--oracle-noise-floor-ms M]"
+                );
                 println!("       baojs-harness --bench-phases [--cases <json>]");
                 println!("       baojs-harness --soak <script> [--rounds N] [--alloc-budget B]");
                 println!(
@@ -404,6 +412,23 @@ where
     }
     if options.bench_phases && options.test262_root.is_some() {
         return Err("--bench-phases and --test262-root are mutually exclusive".to_owned());
+    }
+    if options.bench_wrapped {
+        if options.bench {
+            return Err("--bench-wrapped and --bench are mutually exclusive".to_owned());
+        }
+        if options.bench_phases {
+            return Err("--bench-wrapped and --bench-phases are mutually exclusive".to_owned());
+        }
+        if options.soak.is_some() {
+            return Err("--bench-wrapped and --soak are mutually exclusive".to_owned());
+        }
+        if options.test262_root.is_some() {
+            return Err("--bench-wrapped and --test262-root are mutually exclusive".to_owned());
+        }
+        if options.bench_oracle {
+            return Err("--bench-wrapped and --bench-oracle are mutually exclusive".to_owned());
+        }
     }
     if options.bench_oracle {
         if options.bench {
@@ -436,6 +461,24 @@ where
         if !options.oracle_noise_floor_ms.is_finite() || options.oracle_noise_floor_ms < 0.0 {
             return Err("--oracle-noise-floor-ms must be a finite non-negative number".to_owned());
         }
+    } else if options.bench_wrapped {
+        if options.boa.is_some()
+            || options.sm153.is_some()
+            || options.oracle_iterations.is_some()
+            || options.oracle_warmup.is_some()
+            || options.baojs_bench.is_some()
+        {
+            return Err(
+                "--boa, --sm153, --oracle-iterations, --oracle-warmup and --baojs-bench require --bench-oracle"
+                    .to_owned(),
+            );
+        }
+        if options.oracle_startup_reps == 0 {
+            return Err("--oracle-startup-reps must be at least 1".to_owned());
+        }
+        if !options.oracle_noise_floor_ms.is_finite() || options.oracle_noise_floor_ms < 0.0 {
+            return Err("--oracle-noise-floor-ms must be a finite non-negative number".to_owned());
+        }
     } else if options.boa.is_some()
         || options.sm153.is_some()
         || options.oracle_iterations.is_some()
@@ -446,7 +489,7 @@ where
         || noise_floor_set
     {
         return Err(
-            "--boa, --sm153, --oracle-iterations, --oracle-warmup, --oracle-startup-warmup, --oracle-startup-reps, --oracle-noise-floor-ms and --baojs-bench require --bench-oracle"
+            "--boa, --sm153, --oracle-iterations, --oracle-warmup and --baojs-bench require --bench-oracle; --oracle-startup-warmup, --oracle-startup-reps and --oracle-noise-floor-ms require --bench-oracle or --bench-wrapped"
                 .to_owned(),
         );
     }
@@ -1355,13 +1398,20 @@ fn run_soak(soak: &SoakOptions) -> Result<(), String> {
 /// hard timeout, fail-closed statuses and ratio aggregation.
 const ORACLE_SCHEMA: &str = "baojs-bench-oracle-v1";
 const ORACLE_RATIO_SCHEMA: &str = "baojs-bench-ratio-v1";
+/// @trace REQ-BAOJS-018 in-process wrapped benchmark line schema.
+const WRAPPED_SCHEMA: &str = "baojs-bench-wrapped-v1";
+/// @trace REQ-BAOJS-018 wrapped-mode metric description.
+const WRAPPED_METRIC: &str = "wrapped oracle_wrapper_script(warmup+iterations) wall-clock minus wrapper(0) startup, compile excluded, in-process";
 const ORACLE_DEFAULT_TIMEOUT_SECS: u64 = 60;
 const ORACLE_DEFAULT_STARTUP_WARMUP: usize = 2;
 const ORACLE_DEFAULT_STARTUP_REPS: usize = 5;
 /// @trace REQ-BAOJS-018: default startup-noise floor in milliseconds.
 const ORACLE_DEFAULT_NOISE_FLOOR_MS: f64 = 0.2;
 const NANOS_PER_MILLISECOND: f64 = 1_000_000.0;
-const ORACLE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// @trace REQ-BAOJS-018: 100µs poll granularity. A 10ms sleep quantized every
+/// oracle sample to a 10ms staircase; the v2d farm log showed startup/measured
+/// readings at 20.50, 20.62, 30.78 and 40.93ms.
+const ORACLE_POLL_INTERVAL: Duration = Duration::from_micros(100);
 const ORACLE_STDERR_TAIL_CHARS: usize = 512;
 /// (oracle id, gate literal, pass threshold): the oracle id is the binary
 /// file name (`docs/oracle-execution-contract.md` "Output schema —
@@ -1458,6 +1508,33 @@ pub(crate) fn oracle_noise_floor_check(measured_ns: u64, startup_ns: u64, floor_
     let floor_ns = floor_ms * NANOS_PER_MILLISECOND;
     let delta_ns = u128::from(measured_ns).saturating_sub(u128::from(startup_ns));
     (delta_ns as f64) < floor_ns
+}
+
+/// @trace REQ-BAOJS-018: wrapped-mode fail-closed decision shared by
+/// `--bench-wrapped`. Mirrors `run_oracle_case`: `measured_ns < startup_ns`
+/// is `startup-dominated` (no delta, no ns_per_op); a delta inside the noise
+/// floor is `startup-noise` (delta echoed, no ns_per_op); otherwise `ok` with
+/// `(measured_ns - startup_ns) / iterations`. Reuses `oracle_delta_ns`,
+/// `oracle_noise_floor_check` and `oracle_ns_per_op` so the status rules stay
+/// single-sourced.
+pub(crate) fn wrapped_ns_per_op(
+    measured_ns: u64,
+    startup_ns: u64,
+    iterations: usize,
+    noise_floor_ms: f64,
+) -> (&'static str, Option<u64>, Option<f64>) {
+    let Some(delta_ns) = oracle_delta_ns(measured_ns, startup_ns) else {
+        return ("startup-dominated", None, None);
+    };
+    if oracle_noise_floor_check(measured_ns, startup_ns, noise_floor_ms) {
+        return ("startup-noise", Some(delta_ns), None);
+    }
+    match oracle_ns_per_op(measured_ns, startup_ns, iterations) {
+        Some(ns_per_op) => ("ok", Some(delta_ns), Some(ns_per_op)),
+        // Zero iterations (callers reject iterations=0 before timing) fails
+        // closed with the generic error status instead of fabricating a value.
+        None => ("error", None, None),
+    }
 }
 
 /// @trace REQ-BAOJS-018: bounded stderr tail attached to `error` status lines.
@@ -1640,8 +1717,9 @@ fn oracle_temp_script_path() -> PathBuf {
 
 /// @trace REQ-BAOJS-018: process wall-clock from spawn to exit. Pipes are
 /// drained on helper threads so a chatty oracle cannot block on a full pipe;
-/// `try_wait` is polled every 10ms and the child is killed at the hard
-/// timeout.
+/// `try_wait` is polled every 100µs (a 10ms poll quantized `elapsed_ns` to a
+/// 10ms staircase: 20.50/20.62/30.78/40.93ms in the v2d farm log) and the
+/// child is killed at the hard timeout.
 fn run_oracle_process(oracle: &Path, script_path: &Path, timeout: Duration) -> OracleProcessResult {
     let started = Instant::now();
     let mut child = match Command::new(oracle)
@@ -2060,6 +2138,136 @@ fn run_bench_oracle(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// @trace REQ-BAOJS-018: wrapped-mode sample collector: `warmup` throwaway
+/// runs followed by `reps` timed samples over the already-compiled program.
+fn collect_wrapped_samples<F>(
+    warmup: usize,
+    reps: usize,
+    mut run_once: F,
+) -> Result<Vec<u64>, String>
+where
+    F: FnMut() -> Result<Duration, String>,
+{
+    for _ in 0..warmup {
+        run_once()?;
+    }
+    let mut samples = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        samples.push(duration_nanos(run_once()?));
+    }
+    Ok(samples)
+}
+
+/// @trace REQ-BAOJS-018 in-process wrapped benchmark mode (`--bench-wrapped`):
+/// uses the same `oracle_wrapper_script(source, warmup + iterations)` inner
+/// loop as the process-external oracles, compiles both the `wrapper(0)` probe
+/// and the total wrapper once per case outside the timing window, takes the
+/// minimum over K warmups + R samples for `startup_ns` and `measured_ns`,
+/// subtracts the startup floor, and emits one `baojs-bench-wrapped-v1` line
+/// per case that `parse_baojs_bench` can consume directly.
+fn run_bench_wrapped(options: &Options) -> Result<(), String> {
+    let text = fs::read_to_string(&options.cases)
+        .map_err(|error| format!("cannot read {}: {error}", options.cases.display()))?;
+    let bench: BenchFile =
+        serde_json::from_str(&text).map_err(|error| format!("invalid bench file: {error}"))?;
+    if bench.measured {
+        return Err(
+            "bench case file carries measured results; it must contain workloads only".to_owned(),
+        );
+    }
+    for case in bench.cases {
+        if case.iterations == 0 {
+            return Err(format!(
+                "bench `{}` has iterations=0; refusing to divide by zero",
+                case.name
+            ));
+        }
+        let total_iterations = case
+            .warmup
+            .checked_add(case.iterations)
+            .ok_or_else(|| format!("bench `{}` warmup + iterations overflows usize", case.name))?;
+        let wrapper_zero = oracle_wrapper_script(&case.source, 0);
+        let wrapper_total = oracle_wrapper_script(&case.source, total_iterations);
+        let zero_program = baojs_interpreter::compile(&wrapper_zero).map_err(|error| {
+            format!(
+                "bench `{}` compile startup wrapper failed: {error}",
+                case.name
+            )
+        })?;
+        let total_program = baojs_interpreter::compile(&wrapper_total).map_err(|error| {
+            format!(
+                "bench `{}` compile measured wrapper failed: {error}",
+                case.name
+            )
+        })?;
+        let startup_samples = collect_wrapped_samples(
+            options.oracle_startup_warmup,
+            options.oracle_startup_reps,
+            || {
+                let started = Instant::now();
+                let mut vm = baojs_interpreter::Vm::with_host(
+                    Rc::clone(&zero_program),
+                    Box::new(baojs_interpreter::NullHost),
+                );
+                vm.run().map_err(|error| {
+                    format!("bench `{}` startup wrapper failed: {error}", case.name)
+                })?;
+                Ok(started.elapsed())
+            },
+        )?;
+        let Some(startup_ns) = oracle_startup_min(&startup_samples) else {
+            return Err(format!(
+                "bench `{}` startup floor produced no samples",
+                case.name
+            ));
+        };
+        let measured_samples = collect_wrapped_samples(
+            options.oracle_startup_warmup,
+            options.oracle_startup_reps,
+            || {
+                let started = Instant::now();
+                let mut vm = baojs_interpreter::Vm::with_host(
+                    Rc::clone(&total_program),
+                    Box::new(baojs_interpreter::NullHost),
+                );
+                vm.run().map_err(|error| {
+                    format!("bench `{}` measured wrapper failed: {error}", case.name)
+                })?;
+                Ok(started.elapsed())
+            },
+        )?;
+        let Some(measured_ns) = oracle_startup_min(&measured_samples) else {
+            return Err(format!(
+                "bench `{}` measured phase produced no samples",
+                case.name
+            ));
+        };
+        let (status, delta_ns, ns_per_op) = wrapped_ns_per_op(
+            measured_ns,
+            startup_ns,
+            case.iterations,
+            options.oracle_noise_floor_ms,
+        );
+        let mut line = json!({
+            "schema": WRAPPED_SCHEMA,
+            "case": case.name,
+            "iterations": case.iterations,
+            "warmup": case.warmup,
+            "startup_reps": options.oracle_startup_reps,
+            "measured_ns": measured_ns,
+            "startup_ns": startup_ns,
+            "ns_per_op": ns_per_op,
+            "metric": WRAPPED_METRIC,
+            "status": status,
+        });
+        if let Some(delta_ns) = delta_ns {
+            line["delta_ns"] = json!(delta_ns);
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
 fn main() {
     let options = match parse_args() {
         Ok(options) => options,
@@ -2070,6 +2278,8 @@ fn main() {
     };
     let result = if options.bench_oracle {
         run_bench_oracle(&options)
+    } else if options.bench_wrapped {
+        run_bench_wrapped(&options)
     } else if options.bench {
         run_bench(&options)
     } else if options.bench_phases {

@@ -18,7 +18,10 @@
 //!  - ratio aggregation refusing non-ok or missing baojs lines
 //!    (`not-computed` + `gate_pass: false`);
 //!  - ratio direction `oracle / baojs`, gate literals/thresholds per oracle id
-//!    and exact boundary values (10.0 / 0.5 pass).
+//!    and exact boundary values (10.0 / 0.5 pass);
+//!  - `--bench-wrapped` CLI parsing/exclusions, its `wrapped_ns_per_op`
+//!    status boundaries (dominated / noise / ok) and output compatibility
+//!    with `parse_baojs_bench`.
 //!
 //! `baojs-harness` is a binary-only crate (`src/main.rs`, no lib target and
 //! `Cargo.toml` is outside this task's write domain), so the pure helpers are
@@ -39,7 +42,7 @@ mod harness;
 use harness::{
     build_oracle_ratio_line, oracle_gate, oracle_id, oracle_noise_floor_check, oracle_ns_per_op,
     oracle_startup_min, oracle_stderr_tail, oracle_wrapper_script, parse_args_from,
-    parse_baojs_bench,
+    parse_baojs_bench, wrapped_ns_per_op,
 };
 
 #[test]
@@ -139,6 +142,155 @@ fn oracle_cli_args(extra: &[&str]) -> Vec<String> {
     .collect();
     args.extend(extra.iter().map(|arg| (*arg).to_owned()));
     args
+}
+
+fn cli_args(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| (*arg).to_owned()).collect()
+}
+
+#[test]
+fn cli_bench_wrapped_defaults_false_and_parses_with_cases() {
+    let plain = parse_args_from(cli_args(&["--bench", "--cases", "cases.json"]))
+        .expect("plain --bench args");
+    assert!(!plain.bench_wrapped);
+
+    let oracle = parse_args_from(oracle_cli_args(&[])).expect("default oracle args");
+    assert!(!oracle.bench_wrapped);
+
+    let wrapped = parse_args_from(cli_args(&[
+        "--bench-wrapped",
+        "--cases",
+        "wrapped-cases.json",
+    ]))
+    .expect("--bench-wrapped with cases");
+    assert!(wrapped.bench_wrapped);
+
+    let defaults = parse_args_from(cli_args(&["--bench-wrapped"]))
+        .expect("--bench-wrapped alone uses default cases");
+    assert!(defaults.bench_wrapped);
+}
+
+#[test]
+fn cli_bench_wrapped_is_mutually_exclusive_with_other_modes() {
+    let conflicts: [&[&str]; 5] = [
+        &["--bench-wrapped", "--bench"],
+        &["--bench-wrapped", "--bench-phases"],
+        &["--bench-wrapped", "--soak", "soak.js"],
+        &["--bench-wrapped", "--test262-root", "/tmp/test262"],
+        &[
+            "--bench-wrapped",
+            "--bench-oracle",
+            "--baojs-bench",
+            "bench.jsonl",
+            "--boa",
+            "boa-0.22.0",
+        ],
+    ];
+    for args in conflicts {
+        let error = parse_args_from(cli_args(args))
+            .err()
+            .unwrap_or_else(|| panic!("expected conflict for {args:?}"));
+        assert!(
+            error.contains("mutually exclusive"),
+            "args {args:?} error: {error}"
+        );
+    }
+}
+
+#[test]
+fn cli_bench_wrapped_accepts_startup_flags_and_rejects_oracle_only_flags() {
+    let options = parse_args_from(cli_args(&[
+        "--bench-wrapped",
+        "--cases",
+        "cases.json",
+        "--oracle-startup-warmup",
+        "1",
+        "--oracle-startup-reps",
+        "3",
+        "--oracle-noise-floor-ms",
+        "0.5",
+    ]))
+    .expect("wrapped startup flags");
+    assert_eq!(options.oracle_startup_warmup, 1);
+    assert_eq!(options.oracle_startup_reps, 3);
+    assert_eq!(options.oracle_noise_floor_ms, 0.5);
+
+    let error = parse_args_from(cli_args(&["--bench-wrapped", "--oracle-startup-reps", "0"]))
+        .err()
+        .expect("zero reps must be rejected in wrapped mode");
+    assert!(
+        error.contains("--oracle-startup-reps must be at least 1"),
+        "error: {error}"
+    );
+
+    let error = parse_args_from(cli_args(&[
+        "--bench-wrapped",
+        "--oracle-noise-floor-ms",
+        "-0.1",
+    ]))
+    .err()
+    .expect("negative noise floor must be rejected in wrapped mode");
+    assert!(
+        error.contains("--oracle-noise-floor-ms must be a finite non-negative number"),
+        "error: {error}"
+    );
+
+    let error = parse_args_from(cli_args(&["--bench-wrapped", "--boa", "boa-0.22.0"]))
+        .err()
+        .expect("--boa requires --bench-oracle even with --bench-wrapped");
+    assert!(error.contains("require --bench-oracle"), "error: {error}");
+
+    // Existing startup-flag rejection outside both modes is unchanged.
+    let error = parse_args_from(cli_args(&["--bench", "--oracle-startup-warmup", "1"]))
+        .err()
+        .expect("startup flags still require an oracle/wrapped mode");
+    assert!(error.contains("require --bench-oracle"), "error: {error}");
+}
+
+#[test]
+fn wrapped_ns_per_op_covers_dominated_noise_and_ok_boundaries() {
+    // measured < startup: startup-dominated with no delta and no ns_per_op.
+    assert_eq!(
+        wrapped_ns_per_op(100, 101, 10, 0.2),
+        ("startup-dominated", None::<u64>, None::<f64>)
+    );
+    // Delta strictly below the floor: startup-noise, delta echoed, no ns/op.
+    let noise = wrapped_ns_per_op(1_199_999, 1_000_000, 10, 0.2);
+    assert_eq!(noise, ("startup-noise", Some(199_999u64), None::<f64>));
+    // Exact floor value is a real measurement (not noise).
+    let exact_floor = wrapped_ns_per_op(1_200_000, 1_000_000, 10, 0.2);
+    assert_eq!(exact_floor, ("ok", Some(200_000u64), Some(20_000.0f64)));
+    // Normal value: ns_per_op = (measured - startup) / iterations.
+    let ok = wrapped_ns_per_op(1_000_000, 200_000, 100, 0.2);
+    assert_eq!(ok, ("ok", Some(800_000u64), Some(8_000.0f64)));
+    // Zero floor disables the noise guard; negative/NaN floors fail closed.
+    assert_eq!(
+        wrapped_ns_per_op(1_000_000, 200_000, 100, 0.0),
+        ("ok", Some(800_000u64), Some(8_000.0f64))
+    );
+    assert_eq!(wrapped_ns_per_op(10_000, 0, 10, -0.1).0, "startup-noise");
+    assert_eq!(
+        wrapped_ns_per_op(10_000, 0, 10, f64::NAN).0,
+        "startup-noise"
+    );
+    // Zero iterations never yields ok (callers reject iterations=0 first).
+    assert_eq!(
+        wrapped_ns_per_op(1_000_000, 0, 0, 0.0),
+        ("error", None, None)
+    );
+}
+
+#[test]
+fn parse_baojs_bench_consumes_bench_wrapped_schema_lines() {
+    let input = concat!(
+        "{\"schema\":\"baojs-bench-wrapped-v1\",\"case\":\"ok-case\",\"iterations\":200,\"warmup\":20,\"startup_reps\":5,\"measured_ns\":1000,\"startup_ns\":200,\"delta_ns\":800,\"ns_per_op\":4.0,\"metric\":\"wrapped\",\"status\":\"ok\"}\n",
+        "{\"schema\":\"baojs-bench-wrapped-v1\",\"case\":\"noise-case\",\"iterations\":200,\"warmup\":20,\"startup_reps\":5,\"measured_ns\":1000,\"startup_ns\":900,\"delta_ns\":100,\"ns_per_op\":null,\"metric\":\"wrapped\",\"status\":\"startup-noise\"}\n",
+        "{\"schema\":\"baojs-bench-wrapped-v1\",\"case\":\"dominated-case\",\"iterations\":200,\"warmup\":20,\"startup_reps\":5,\"measured_ns\":100,\"startup_ns\":200,\"ns_per_op\":null,\"metric\":\"wrapped\",\"status\":\"startup-dominated\"}\n"
+    );
+    let parsed = parse_baojs_bench(input).expect("wrapped lines must parse");
+    assert_eq!(parsed.get("ok-case"), Some(&Some(4.0)));
+    assert_eq!(parsed.get("noise-case"), Some(&None));
+    assert_eq!(parsed.get("dominated-case"), Some(&None));
 }
 
 #[test]
@@ -988,6 +1140,83 @@ mod process {
             assert!(ratio_line.get("ratio").is_none());
             assert!(ratio_line.get("baojs_ns_per_op").is_none());
         }
+    }
+
+    #[test]
+    fn bench_wrapped_emits_consumable_wrapped_schema_line() {
+        let dir = TestDir::new("wrapped");
+        let cases = write_file(
+            dir.path(),
+            "cases.json",
+            &cases_json(&[("wrapped-case", 1, 5, "var result = 1 + 2;")]),
+        );
+        let output = run_harness(&[
+            "--bench-wrapped",
+            "--cases",
+            path_str(&cases),
+            "--oracle-startup-warmup",
+            "1",
+            "--oracle-startup-reps",
+            "2",
+            "--oracle-noise-floor-ms",
+            "0",
+        ]);
+        assert_success(&output);
+        let lines = parse_jsonl(&output.stdout);
+        assert_eq!(lines.len(), 1, "one wrapped line per case");
+        let line = &lines[0];
+        assert_eq!(line["schema"], "baojs-bench-wrapped-v1");
+        assert_eq!(line["case"], "wrapped-case");
+        assert_eq!(line["iterations"], 5);
+        assert_eq!(line["warmup"], 1);
+        assert_eq!(line["startup_reps"], 2);
+        assert_eq!(
+            line["metric"],
+            "wrapped oracle_wrapper_script(warmup+iterations) wall-clock minus wrapper(0) startup, compile excluded, in-process"
+        );
+        let status = line["status"].as_str().expect("status string");
+        assert!(
+            matches!(status, "ok" | "startup-noise" | "startup-dominated"),
+            "unexpected status {status}: {line}"
+        );
+        let measured = line["measured_ns"].as_u64().expect("measured_ns");
+        let startup = line["startup_ns"].as_u64().expect("startup_ns");
+        match status {
+            "ok" => {
+                assert!(measured >= startup);
+                assert_eq!(line["delta_ns"].as_u64(), Some(measured - startup));
+                let expected = (measured - startup) as f64 / 5.0;
+                let actual = line["ns_per_op"].as_f64().expect("ok ns_per_op");
+                assert!(
+                    (actual - expected).abs() <= expected.abs() * 1e-9 + 1e-9,
+                    "{actual} vs {expected}"
+                );
+            }
+            "startup-noise" => {
+                assert!(measured >= startup);
+                assert!(line["ns_per_op"].is_null());
+                assert_eq!(line["delta_ns"].as_u64(), Some(measured - startup));
+            }
+            "startup-dominated" => {
+                assert!(measured < startup);
+                assert!(line["ns_per_op"].is_null());
+                assert!(line.get("delta_ns").is_none());
+            }
+            other => panic!("unexpected status {other}"),
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let parsed = super::parse_baojs_bench(&text).expect("wrapped output must parse");
+        let expected = if status == "ok" {
+            let value = line["ns_per_op"].as_f64().expect("ok ns_per_op");
+            if value.is_finite() && value > 0.0 {
+                Some(value)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        assert_eq!(parsed.get("wrapped-case"), Some(&expected));
     }
 
     #[test]

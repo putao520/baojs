@@ -58,12 +58,18 @@ only (it proves the body ran); the printed value is not part of the metric.
 
 - One oracle process per (workload, phase). The harness spawns the oracle with
   the wrapped script written to a temp file and measures **process wall-clock**
-  from spawn to exit (`Instant::now()` → `child.wait()`).
+  from spawn to exit (`Instant::now()` → `child.wait()`). `try_wait` polls
+  every 100µs (`ORACLE_POLL_INTERVAL = Duration::from_micros(100)`); the
+  earlier 10ms poll quantized every sample to a 10ms staircase (v2d farm log:
+  20.50, 20.62, 30.78, 40.93ms startup/measured readings).
 - The process runs `warmup + iterations` body executions in an inner loop
   (the wrapper contains `for (var __i = 0; __i < N; __i++) { <body> }`), so
-  start-up cost is amortised across iterations the same way the in-process
-  baojs `--bench` amortises it (baojs `--bench` also compiles + executes the
-  source `iterations` times inside one process).
+  start-up cost is amortised across iterations. The harness's own `--bench`
+  mode does **not** share that shape: it calls `execute_quiet` per operation
+  (a full compile + `Vm::with_host` realm installation + run per op, about
+  1.3ms of fixed cost per op on an empty script), which is why the
+  in-process `--bench-wrapped` mode exists (see "baojs-side wrapped mode"
+  below).
 - **Startup floor**: the harness spawns each oracle with `iterations=0`
   (wrapper with an empty loop) `--oracle-startup-reps` times (default 5)
   after `--oracle-startup-warmup` throwaway spawns (default 2), and records
@@ -89,8 +95,76 @@ only (it proves the body ran); the printed value is not part of the metric.
   Non-zero exit → `"status":"error"` with stderr tail. These statuses are
   fail-closed: the ratio aggregator refuses to compute a ratio unless every
   workload has two `ok` lines (baojs + oracle) for that oracle.
-- baojs side of the ratio = the existing `--bench` line for the same case
-  (schema `baojs-bench-v1`, `ns_per_op`), produced in the same farm run.
+- baojs side of the ratio: the JSONL passed via `--baojs-bench` (schema
+  `baojs-bench-wrapped-v1` from `--bench-wrapped`, or the legacy
+  `--bench` line for the same case), produced in the same farm run.
+
+## baojs-side wrapped mode (`--bench-wrapped`)
+
+Two baojs-side measurement shapes exist:
+
+| mode | per-op shape | fixed cost | role |
+|---|---|---|---|
+| `--bench --cases <json>` (legacy) | `execute_quiet` per op: compile + `Vm::with_host` (full realm install) + run | about 1.3ms per op even on an empty script | legacy baseline comparison only |
+| `--bench-wrapped [--cases <json>]` | one program per case: `oracle_wrapper_script(source, warmup + iterations)` executed once inside one VM; `wrapper(0)` startup floor subtracted | compile outside the timing window; startup floor subtracted | parity with the process-external oracles; the `--baojs-bench` input for `--bench-oracle` |
+
+`--bench-wrapped` details:
+
+- Same wrapper as the oracles (`oracle_wrapper_script`), so the measured
+  program body runs `warmup + iterations` times in an inner loop inside one
+  process/VM.
+- Compile happens once per wrapper **outside** the timing window: the
+  harness compiles `wrapper(0)` and `wrapper(warmup + iterations)` with
+  `baojs_interpreter::compile` before starting any `Instant`.
+- Startup floor: `oracle_startup_warmup` (K, default 2) throwaway runs of
+  `wrapper(0)` followed by `oracle_startup_reps` (R, default 5) timed runs;
+  the minimum is `startup_ns`. `measured_ns` is collected the same way over
+  `wrapper(warmup + iterations)` (K warmups, R timed samples, minimum).
+- `ns_per_op = (measured_ns - startup_ns) / iterations` with the same
+  fail-closed statuses as `--bench-oracle`: `startup-dominated` when
+  `measured_ns < startup_ns`, `startup-noise` when the delta is below
+  `--oracle-noise-floor-ms` (default 0.2). Both emit `ns_per_op: null`.
+- `--oracle-startup-warmup`, `--oracle-startup-reps` and
+  `--oracle-noise-floor-ms` are accepted in both `--bench-oracle` and
+  `--bench-wrapped`; `--oracle-startup-reps` must be at least 1 and the
+  noise floor must be a finite non-negative number.
+- `--bench-wrapped` is mutually exclusive with `--bench`, `--bench-phases`,
+  `--soak`, `--test262-root` and `--bench-oracle`.
+- The oracle run of the same workload uses the same `warmup` and
+  `iterations`, so both sides share the same `warmup + iterations` loop
+  length.
+
+Invocation:
+
+```
+baojs-harness --bench-wrapped --cases bench/cases.json \
+  --oracle-startup-warmup <K> --oracle-startup-reps <R> \
+  --oracle-noise-floor-ms <M> > baojs-bench.jsonl
+baojs-harness --bench-oracle --cases bench/cases.json \
+  --boa <bin> --sm153 <bin> --baojs-bench baojs-bench.jsonl --output ratio.jsonl
+```
+
+`parse_baojs_bench` consumes `--bench-wrapped` output directly: it reads
+`case`, `status == "ok"` and a positive finite `ns_per_op`; lines with
+`startup-dominated` / `startup-noise` (where `ns_per_op` is `null`) are kept
+as `None` and make the ratio `not-computed`.
+
+### Output schema — `baojs-bench-wrapped-v1`
+
+One JSON object per workload on stdout:
+
+```json
+{"schema":"baojs-bench-wrapped-v1","case":"arith-loop",
+ "iterations":200,"warmup":20,"startup_reps":5,
+ "measured_ns":123456789,"startup_ns":4500000,"delta_ns":118956789,
+ "ns_per_op":594783,"metric":"wrapped oracle_wrapper_script(warmup+iterations) wall-clock minus wrapper(0) startup, compile excluded, in-process",
+ "status":"ok"}
+```
+
+`delta_ns` is omitted for `startup-dominated` lines; `ns_per_op` is `null`
+for `startup-dominated` and `startup-noise` lines. The metric string is
+fixed: `wrapped oracle_wrapper_script(warmup+iterations) wall-clock minus
+wrapper(0) startup, compile excluded, in-process`.
 
 ## Invocation
 
@@ -106,7 +180,11 @@ baojs-harness --bench-oracle --cases bench/cases.json \
 
 `--boa` and `--sm153` are each optional; at least one must be present.
 `--baojs-bench` is required: it is the JSONL file produced by `baojs-harness
---bench --cases bench/cases.json` in the same container.
+--bench-wrapped --cases bench/cases.json` (schema `baojs-bench-wrapped-v1`)
+in the same container. The legacy `baojs-harness --bench --cases
+bench/cases.json` output (schema `baojs-bench-v1`, per-op compile + realm
+cost) is also accepted by `parse_baojs_bench` for baseline comparison, but it
+is not measurement parity with the oracles.
 
 ## Output schema — `baojs-bench-oracle-v1`
 
@@ -138,5 +216,7 @@ not `ok` emits a ratio line with `"status":"not-computed"` and
 
 The bench report (`docs/bench-report-<date>.md`) is written only after a
 farm run; it must quote the raw JSONL and state, per workload, both ns/op
-values and the ratio. A ratio below the gate is reported as a failure of
-REQ-BAOJS-018-AC01, not re-baselined.
+values and the ratio. The baojs side quoted for the gate is the
+`--bench-wrapped` output (`baojs-bench-wrapped-v1`); `--bench` numbers are
+legacy baseline comparison only. A ratio below the gate is reported as a
+failure of REQ-BAOJS-018-AC01, not re-baselined.
