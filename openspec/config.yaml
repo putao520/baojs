@@ -1,0 +1,42 @@
+schema: spec-driven
+
+# Project context (optional)
+# Add only constraints that should guide OpenSpec artifacts and workflows.
+context: |
+  baojs 是纯 Rust JavaScript 引擎子项目（目标替代 vendor/mozjs），用户裁决 2026-12-08
+  「我们自己开个子项目来实现 mozjs 的 rust 化，而且性能优化版」；2026-12-12 裁决
+  「按 SOP 推进，先完成 PRD->SPEC 设计，再用 OpenSpec Propose 做完整开发计划，再并发执行这个计划」。
+
+  治理与纪律（不可违反）：
+  - 上游治理锚：bao 主仓 SPEC REQ-PURE-015（groundedIn -> PRD-REQ-PURE-010）；baojs 本仓
+    PRD/SPEC（PRD/、SPEC/，gsc-spec HTML 载体）为本子项目的派生契约层，其 prd-req 必须
+    引 user-verbatim 裁决原话作为 authority。
+  - 语义真源 = ECMA-262（tc39.es）与官方 test262 语料；harness 固定在 revision
+    169bb1606b2fa39589677883e833eb5ebf210cd9 的 5,451 条真实路径。
+  - 波内禁跑项目编译测试：Executor 只做静态编写 + rustfmt --edition 2024 --check；
+    cargo build/test/clippy/bench 与 test262 一律由主会话在 farm 容器单路执行（用户立法
+    2026-12-08「所有代码工作都做完再测试」）。
+  - 反指纹与性能零回退：bench 用 farm 同机基线，回退 >5% 禁收口。
+  - 禁 fallback/降级/占位；不接 bao 主树（servo 接入 P5 宪法级另裁）。
+
+# Per-artifact rules (optional)
+rules:
+  tasks:
+    - 每个任务必须绑定真实 REQ id（本仓 SPEC 或上游 REQ-PURE-015）与文件域；文件域互斥才可并发。
+    - 每个任务列出验收口径（farm V 波末一次测的 BUILD/TESTS/T262/BENCH RC 或测试计数锚）。
+    - 禁止「优化/完善」类无验收口径的模糊任务。
+  design:
+    - 任何语义实现必须引用 ECMA-262 章节与 test262 锚；禁止自创语义。
+    - 架构决策（JIT/GC 迁移/compiler 解耦）须给文件域与依赖 DAG。
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing

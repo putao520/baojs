@@ -1,0 +1,37 @@
+[package]
+name = "icu-collator-datagen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Export the ICU4X 2.4 search collation tailoring blob consumed by baojs Intl.Collator"
+
+# Standalone build-time tool: not a member of the baojs workspace. The empty
+# [workspace] table keeps Cargo from treating it as part of the repository
+# root workspace, so its (large) datagen dependency tree never enters the
+# runtime Cargo.lock.
+[workspace]
+
+[dependencies]
+# @trace REQ-BAOJS-026 @trace PRD-REQ-BAOJS-017 official ICU4X datagen chain.
+# Exact pins: same ICU4X 2.4.0 line as the runtime; the marker `::INFO`
+# constants used by with_markers live behind `icu/datagen` (already required
+# by icu_provider_source).
+icu = { version = "=2.4.0", default-features = false, features = ["datagen"] }
+# @trace REQ-BAOJS-026 @trace PRD-REQ-BAOJS-017 BlobExporter + ExportDriver.
+# Only the blob exporter is needed: no rayon (deterministic serial marker
+# iteration), no fs/baked exporters.
+icu_provider_export = { version = "=2.4.0", default-features = false, features = ["blob_exporter"] }
+# @trace REQ-BAOJS-026 @trace PRD-REQ-BAOJS-017 SourceDataProvider built from
+# local CLDR 49.0.0 + icuexportdata release-79.1rc paths. `default-features =
+# false` disables the `networking` feature (ureq); inputs are always explicit
+# local paths passed on the command line.
+icu_provider_source = { version = "=2.4.0", default-features = false }
+# @trace REQ-BAOJS-026 @trace PRD-REQ-BAOJS-017 `filetime` is a transitive
+# dependency of `tar` (pulled in by `icu_provider_source` to read the local
+# source archives). `filetime` 0.2.30 uses the unstable `fs_set_times` library
+# feature (`error[E0658]` at filetime-0.2.30/src/lib.rs:278/323), which the
+# workspace toolchain nightly-2026-07-20 does not support. Pin the version the
+# main bao Cargo.lock already uses and compiles: 0.2.29.
+filetime = "=0.2.29"

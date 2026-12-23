@@ -1,0 +1,144 @@
+[package]
+name = "baojs-interpreter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+baojs-bytecode = { path = "../bytecode" }
+# @trace REQ-PURE-015 exact pin: the same version the bao lock resolves and
+# the local registry/farm cargo cache already holds (offline-safe rebuild).
+num-bigint = "=0.4.6"
+# @trace REQ-BAOJS-004 ECMAScript RegExp execution core (only crate; no C deps).
+# `utf16` enables matching against &[u16] code-unit slices, aligning with
+# JsString's representation (re-added after the 5.x tree churn dropped it).
+regress = { version = "=0.12.0", features = ["utf16"] }
+
+# @trace REQ-BAOJS-020 exact pin: ECMAScript RegExp execution core.
+# utf16 feature enables matching directly against &[u16] code-unit slices,
+# which aligns with JsString's internal representation and avoids UTF-8
+# round-trips for pattern input and search text.
+# @trace REQ-PURE-015 @trace REQ-BAOJS-007 ICU4X 2.4.x — ECMA-402 Intl service module (pure Rust, no C deps).
+# Pin set per docs/icu4x-evaluation.md §3.1 / §8 (crates.io real-measured 2026-12-12).
+# `default-features = false` on the meta crate + explicit `compiled_data` keeps the
+# baked-data path; `unstable` is required for DisplayNames/RelativeTimeFormat and
+# CompactDecimalFormatter (B-host-composed / unstable surfaces); `serde` enables
+# the ICU4X `*_with_buffer_provider` constructors and
+# `AsDeserializingBufferProvider` used by the Collator search blob path
+# (REQ-BAOJS-026).
+icu = { version = "=2.4.0", default-features = false, features = ["compiled_data", "unstable", "serde"] }
+# Feature-unification note: `icu` meta's `unstable` feature does NOT enable
+# `icu_decimal/unstable`, but `CompactDecimalFormatter` is gated on
+# `icu_decimal/unstable`. This direct dependency with the extra feature turns on
+# the feature for the unified icu_decimal instance (no duplicate crate).
+icu_decimal = { version = "=2.4.0", default-features = false, features = ["compiled_data", "alloc", "unstable"] }
+# SPEC AC01 design-input pin (exact, not range) — consumed by the unstable-face
+# wave (DisplayNames/RelativeTimeFormat); declared now so the lock stays on 0.7.0.
+icu_experimental = { version = "=0.7.0", default-features = false, features = ["compiled_data"] }
+# Unify the `auto` feature for `WordSegmenter::new_auto`; `icu` does not forward it.
+icu_segmenter = { version = "=2.4.0", default-features = false, features = ["compiled_data", "auto"] }
+# @trace REQ-BAOJS-007 ICU4X-internal decimal primitive crate. The service layer
+# uses `fixed_decimal::{Decimal, Sign, SignedRoundingMode, UnsignedRoundingMode,
+# RoundingIncrement}` directly for host-side signDisplay/roundingMode composition
+# (ECMA-402 NumberFormat gaps 3/5). This is the exact `fixed_decimal` version the
+# ICU4X 2.4 dependency tree already resolves (lock entry 0.7.3, deps
+# displaydoc/smallvec/writeable all present) — promoting it to a direct
+# dependency adds no new crate to the tree and no new external project.
+fixed_decimal = "=0.7.3"
+# @trace REQ-BAOJS-007 ICU4X-internal string-sink crate. The Intl service layer
+# implements `writeable::PartsWrite` (writing to `String` through
+# `Writeable::write_to_parts`/`write_to_string`) for `formatToParts` part
+# annotations and plain `format` rendering. This is the exact `writeable`
+# version the ICU4X 2.4 tree already resolves (lock entry 0.6.4) — promoting it
+# to a direct dependency adds no new crate to the tree.
+writeable = "=0.6.4"
+# @trace REQ-BAOJS-025 @trace PRD-REQ-BAOJS-016 IANA TZDB data source for
+# Intl.DateTimeFormat `timeZone`/`timeZoneName`: exact pin (same convention as
+# num-bigint/regress). Default features include `tzdb-zoneinfo` (system
+# /usr/share/zoneinfo) and `tzdb-bundle-platform` (non-Unix platforms); no
+# `static`/`tzdb-bundle-always` feature is enabled.
+jiff = "=0.2.46"
+# @trace REQ-BAOJS-025 @trace PRD-REQ-BAOJS-016 The `icu` meta crate does not
+# forward `unstable_jiff_0_2` (`icu-2.4.0/Cargo.toml` has no such feature), so
+# the feature is enabled on a direct `icu_datetime` dependency. Per
+# `icu_datetime-2.4.0/Cargo.toml` (`unstable_jiff_0_2` feature):
+# `["dep:jiff", "icu_time/unstable_jiff_0_2", "icu_calendar/unstable_jiff_0_2"]`
+# — this turns on the jiff input/zone bridges in icu_time and icu_calendar for
+# the unified 2.4.0 instances (no duplicate crate, no new dependency).
+icu_datetime = { version = "=2.4.0", default-features = false, features = ["compiled_data", "unstable_jiff_0_2"] }
+# @trace REQ-BAOJS-025 @trace PRD-REQ-BAOJS-016 `icu_time` declares
+# `unstable_jiff_0_2 = ["dep:jiff", "icu_calendar/unstable_jiff_0_2"]`
+# (`icu_time-2.4.0/Cargo.toml`); the feature is also forwarded by the
+# `icu_datetime` dependency above, and is declared here explicitly so the
+# jiff bridge wiring is visible at the manifest level. Same 2.4.0 instance the
+# `icu` meta crate already resolves (no new crate).
+icu_time = { version = "=2.4.0", default-features = false, features = ["compiled_data", "unstable_jiff_0_2"] }
+# @trace REQ-BAOJS-026 @trace PRD-REQ-BAOJS-017 ICU4X 2.4 runtime data-provider
+# chain for `Intl.Collator` `usage: "search"`: the official datagen postcard blob
+# `crates/interpreter/data/collator_search.blob` (produced by
+# `tools/icu-collator-datagen`) is loaded once through `BlobDataProvider`,
+# wrapped in `LocaleFallbackProvider` (`icu_provider_adapters`), and consumed by
+# `Collator::try_new_with_buffer_provider` with `CollationType::Search`. The
+# same buffer provider is probed for `CollationMetadataV1` availability during
+# `resolvedOptions` collation resolution, which needs the `icu_provider` trait
+# surface directly. All three are exact pins on the ICU4X 2.4.0 line already
+# resolved by `icu` (no duplicate crate, no new external project; `postcard` 1.x
+# arrives transitively via `icu_provider_blob`).
+icu_provider = { version = "=2.4.0", default-features = false, features = ["alloc", "serde"] }
+icu_provider_adapters = { version = "=2.4.0", default-features = false }
+icu_provider_blob = { version = "=2.4.0", default-features = false }
+
+# @trace REQ-BAOJS-011 Cranelift JIT/tiering — optional JIT backend behind the
+# `jit` feature. Default build stays interpreter-only; enabling `jit` pulls in
+# the pinned Cranelift 0.130.2 family (MSRV 1.91.0 == workspace rust-version;
+# see docs/cranelift-evaluation.md §3). The code that *uses* these crates lives in
+# `crates/interpreter/src/jit/` (feature-gated), so the interpreter binary does
+# not link them when the feature is off.
+[features]
+default = []
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+    "dep:cranelift-control",
+]
+
+[dependencies.cranelift-codegen]
+version = "=0.130.2"
+optional = true
+default-features = false
+features = ["std", "unwind", "host-arch"]
+
+[dependencies.cranelift-frontend]
+version = "=0.130.2"
+optional = true
+default-features = false
+features = ["std"]
+
+[dependencies.cranelift-jit]
+version = "=0.130.2"
+optional = true
+
+[dependencies.cranelift-module]
+version = "=0.130.2"
+optional = true
+default-features = false
+features = ["std"]
+
+[dependencies.cranelift-native]
+version = "=0.130.2"
+optional = true
+default-features = false
+features = ["std"]
+
+[dependencies.cranelift-control]
+version = "=0.130.2"
+optional = true
+
+[[test]]
+name = "jit_differential"
+path = "tests/jit_differential.rs"
+required-features = ["jit"]

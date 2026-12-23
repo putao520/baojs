@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-spec-root>
+<head>
+  <meta charset="utf-8">
+  <meta name="spec-file" content="04-DATA-MODEL">
+  <meta name="spec-category" content="4+1-develop">
+  <link rel="spec:depends" href="01-BUSINESS.html">
+  <link rel="spec:depends" href="02-SYSTEM.html">
+  <meta name="spec-title" content="baojs — 开发视图：数据模型">
+  <title>baojs — 开发视图：数据模型</title>
+  <script type="application/ld+json">
+  { "@context":"https://spec.gsc.local/v1", "@type":"SpecDocument", "id":"04-DATA-MODEL", "dependencies":[], "children":[] }
+  </script>
+</head>
+<body>
+  <header data-spec-header>
+    <h1>baojs — 开发视图：数据模型</h1>
+    <nav data-spec-breadcrumb>
+      <a href="./00-INDEX.html">SPEC</a> &gt; <span>baojs — 开发视图：数据模型</span>
+    </nav>
+  </header>
+  <main data-spec-content>
+  <p>本文件由 prd_spec_scaffold 初始化生成——模型树锚点是 completeness 校验的占位锚点；Entity 经 spec_write（elementType=entity）写入本文件。</p>
+  <section id="artifact-model-tree" data-artifact-type="model-tree">
+    <h2>模型树</h2>
+    <p>占位——替换为 baojs 的数据模型树/ER 关系。</p>
+  </section><section id="req-baojs-009" data-req="REQ-BAOJS-009" data-req-status="unknown" data-req-domain="baojs" data-req-category="data" data-groundedin="PRD-REQ-BAOJS-005" data-authority-waived="SPEC req 派生自 PRD-REQ-BAOJS-005（Rc→GcHandle arena 全迁移 登记后续），GC arena 为 GC-HEAP 基础设施。|2026-12-12" data-updated-at="2026-12-12T06:35:05Z">
+      <h3>REQ-BAOJS-009 GC arena/GcHandle</h3><div data-criterion="JS 对象图入受控句柄/根，不保留循环泄漏 Rc 图；根枚举覆盖帧/regs/locals/cells/upvalues/挂起 continuation 帧全字段及新增 Value 变体；循环可回收、弱语义与 soak 判据冻结。" data-criterion-id="REQ-BAOJS-009-AC01">JS 对象图入受控句柄/根，不保留循环泄漏 Rc 图；根枚举覆盖帧/regs/locals/cells/upvalues/挂起 continuation 帧全字段及新增 Value 变体；循环可回收、弱语义与 soak 判据冻结。</div>
+    </section><section id="req-baojs-016" data-req="REQ-BAOJS-016" data-req-status="unknown" data-req-domain="baojs" data-req-category="data" data-groundedin="PRD-REQ-BAOJS-007" data-updated-at="2026-12-12T06:37:55Z">
+      <h3>REQ-BAOJS-016 GC v1 与 soak</h3><div data-criterion="GC v1 与 soak 判据冻结：GC v1+soak+81.7% pass 已达成；6.2 勾选仅在 GC v1+soak 与 generators 皆达成时进行。" data-criterion-id="REQ-BAOJS-016-AC01">GC v1 与 soak 判据冻结：GC v1+soak+81.7% pass 已达成；6.2 勾选仅在 GC v1+soak 与 generators 皆达成时进行。</div>
+    </section><section id="req-baojs-019" data-req="REQ-BAOJS-019" data-req-status="unknown" data-req-domain="baojs" data-req-category="data" data-groundedin="PRD-REQ-BAOJS-014" data-updated-at="2026-12-12T11:03:28Z">
+      <h3>REQ-BAOJS-019 验收语料基线</h3><div data-criterion="验收语料基线=全量 test262 语料；先盘全量语料（各域文件数/features/host 依赖）再定分母；5,451 条清单降级为回归门（V29 基线 positive 1,073/fail 34/engine-surface 94/parse-negative 4,250-0 作回归参考）；分母确定前不得把任何比例当作验收通过线（用户 2026-12-12T08:01:44.704Z 回执「先盘全量语料再定分母」）。" data-criterion-id="REQ-BAOJS-019-AC01" data-updated-at="2026-12-12T11:03:28Z">验收语料基线=全量 test262 语料；先盘全量语料（各域文件数/features/host 依赖）再定分母；5,451 条清单降级为回归门（V29 基线 positive 1,073/fail 34/engine-surface 94/parse-negative 4,250-0 作回归参考）；分母确定前不得把任何比例当作验收通过线（用户 2026-12-12T08:01:44.704Z 回执「先盘全量语料再定分母」）。</div>
+    </section><section id="req-baojs-021" data-req="REQ-BAOJS-021" data-req-status="unknown" data-req-domain="baojs" data-req-category="data" data-groundedin="PRD-REQ-BAOJS-014" data-updated-at="2026-12-12T11:04:25Z">
+      <h3>REQ-BAOJS-021 全量语料先盘点（分母前置任务）</h3><div data-criterion="全量 test262 语料盘点（各域文件数/features/host 依赖）先于分母确定；5,451 条清单降级为回归门；分母确定前不得把任何比例当作验收通过线。" data-criterion-id="REQ-BAOJS-021-AC01">全量 test262 语料盘点（各域文件数/features/host 依赖）先于分母确定；5,451 条清单降级为回归门；分母确定前不得把任何比例当作验收通过线。</div>
+    </section>
+  </main>
+  <footer data-spec-footer>
+    <address data-spec-ssot>SSOT 定义者：04-DATA-MODEL.html</address>
+  </footer>
+</body>
+</html>

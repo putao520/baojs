@@ -1,0 +1,9 @@
+[package]
+name = "baojs-bytecode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+leb128 = "0.2.7"

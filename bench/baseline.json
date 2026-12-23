@@ -1,0 +1,23 @@
+{
+  "schema": "baojs-bench-baseline-v1",
+  "measured": true,
+  "note": "P1 bytecode-interpreter baseline, RE-MEASURED after BOA removal (self-written lexer+parser+AST, zero boa_* dependencies). Farm (16.18.0.1) Docker, single process, release profile, metric = compile+execute end-to-end per op. Workloads frozen in bench/cases.json. Values copied verbatim from the farm run log (bao repo .claude/v-farm-baojs-rerun2.log, BENCH_RC=0, 2026-12-10). The previous BOA-form baseline (v-farm-baojs-p1-2.log) is superseded and must not be used as a reference.",
+  "engine_revision": "baojs P1 self-written parser (parser/{mod,span,ast,lexer,parser}.rs; compiler.rs consuming owned AST; Cargo.toml boa-free), validated by farm V rerun, 2026-12-10",
+  "measured_at": "2026-12-10 (farm container clock; run after BOA removal)",
+  "environment": {
+    "host": "farm 16.18.0.1 docker compose project bao-baojs-v (image bao-build:ubuntu24)",
+    "profile": "release",
+    "toolchain": "nightly-2026-07-20 (RUSTUP_HOME=/usr/local/rustup, CARGO_HOME=/usr/local/cargo)",
+    "metric": "compile+execute end-to-end, same process"
+  },
+  "cases": [
+    { "name": "arith-loop",      "warmup": 20, "iterations": 200, "ns_per_op": 1538793.93,  "status": "ok" },
+    { "name": "fib-recursion",   "warmup": 20, "iterations": 100, "ns_per_op": 5880807.95,  "status": "ok" },
+    { "name": "string-concat",   "warmup": 20, "iterations": 200, "ns_per_op": 263424.555,  "status": "ok" },
+    { "name": "array-index",     "warmup": 20, "iterations": 200, "ns_per_op": 2986741.515, "status": "ok" },
+    { "name": "object-property", "warmup": 20, "iterations": 200, "ns_per_op": 779552.59,   "status": "ok" },
+    { "name": "bitwise-loop",    "warmup": 20, "iterations": 200, "ns_per_op": 684565.105,  "status": "ok" },
+    { "name": "function-calls",  "warmup": 20, "iterations": 200, "ns_per_op": 767593.455,  "status": "ok" },
+    { "name": "compare-branch",  "warmup": 20, "iterations": 200, "ns_per_op": 612742.69,   "status": "ok" }
+  ]
+}

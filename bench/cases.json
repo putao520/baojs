@@ -1,0 +1,55 @@
+{
+  "schema": "baojs-bench-v1",
+  "measured": false,
+  "note": "Workloads are frozen P1 bytecode-interpreter shapes. Baseline numbers are produced only by the farm V wave; this file contains no fabricated measurements.",
+  "cases": [
+    {
+      "name": "arith-loop",
+      "warmup": 20,
+      "iterations": 200,
+      "source": "var i = 0; var s = 0; while (i < 1000) { s = s + i * 3 - 1; i = i + 1; }"
+    },
+    {
+      "name": "fib-recursion",
+      "warmup": 20,
+      "iterations": 100,
+      "source": "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } var r = fib(18);"
+    },
+    {
+      "name": "string-concat",
+      "warmup": 20,
+      "iterations": 200,
+      "source": "var s = \"\"; var i = 0; while (i < 200) { s = s + \"ab\"; i = i + 1; }"
+    },
+    {
+      "name": "array-index",
+      "warmup": 20,
+      "iterations": 200,
+      "source": "var a = []; var i = 0; while (i < 500) { a[i] = i * 2; i = i + 1; } var s = 0; i = 0; while (i < a.length) { s = s + a[i]; i = i + 1; }"
+    },
+    {
+      "name": "object-property",
+      "warmup": 20,
+      "iterations": 200,
+      "source": "var o = { x: 0 }; var i = 0; while (i < 500) { o.x = o.x + i; i = i + 1; }"
+    },
+    {
+      "name": "bitwise-loop",
+      "warmup": 20,
+      "iterations": 200,
+      "source": "var x = 0; var i = 0; while (i < 500) { x = (x ^ i) << 1; i = i + 1; }"
+    },
+    {
+      "name": "function-calls",
+      "warmup": 20,
+      "iterations": 200,
+      "source": "function inc(v) { return v + 1; } var v = 0; var i = 0; while (i < 500) { v = inc(v); i = i + 1; }"
+    },
+    {
+      "name": "compare-branch",
+      "warmup": 20,
+      "iterations": 200,
+      "source": "var n = 0; var i = 0; while (i < 500) { if (i % 3 === 0 && i % 5 !== 0) { n = n + 1; } i = i + 1; }"
+    }
+  ]
+}

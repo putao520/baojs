@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><title>baojs — 01-VISION — 目标/persona/约束假设</title></head>
+<body>
+<main data-spec-content="">
+<h1>baojs — 01-VISION — 目标/persona/约束假设</h1>
+<p>本文件由 prd_spec_scaffold 初始化生成——请写入 baojs 的产品目标、persona、约束与假设；PRD-REQ 需求条目经 prd 工具（elementType=prd-req）写入。</p>
+<section id="prd-dec-contract-write-protocol" data-prd-decision="PRD-DEC-CONTRACT-WRITE-PROTOCOL" data-updated-at="2026-12-12T11:07:36Z"><h3>PRD-DEC-CONTRACT-WRITE-PROTOCOL 契约类写入执行协议：串行小步 + 每步回读 + 禁止重试风暴</h3><div data-decision="契约类写入执行协议：串行小步 + 每步回读 + 禁止重试风暴。五条：1) 任一契约写入（spec_write/prd 修订）失败后不得重发同一调用，必须先回读磁盘确认实际落盘状态再决定后续动作（internal error ≠ 未写入）；2) 契约类写入一律串行小步提交，单步完成后立即回读验证该条目在磁盘上存在且内容正确方可进入下一步；3) 禁止对同一批 REQ/DEC 并行发出重复写入调用，出现 N 份近似条目视为违规，须串行清理且每改一条立即回读；4) 批量写入后须运行三审计（prd_coverage/spec_grounding/health）归零才可宣告完成；5) 本条为治理纪律类决策，适用于所有 AI 主导的契约落盘操作，不限于 SPEC/PRD。">决策: 契约类写入执行协议：串行小步 + 每步回读 + 禁止重试风暴。五条：1) 任一契约写入（spec_write/prd 修订）失败后不得重发同一调用，必须先回读磁盘确认实际落盘状态再决定后续动作（internal error ≠ 未写入）；2) 契约类写入一律串行小步提交，单步完成后立即回读验证该条目在磁盘上存在且内容正确方可进入下一步；3) 禁止对同一批 REQ/DEC 并行发出重复写入调用，出现 N 份近似条目视为违规，须串行清理且每改一条立即回读；4) 批量写入后须运行三审计（prd_coverage/spec_grounding/health）归零才可宣告完成；5) 本条为治理纪律类决策，适用于所有 AI 主导的契约落盘操作，不限于 SPEC/PRD。</div><div data-rationale="2026-12-12 baojs 会话实证：批量并行发出几十份重复 spec_write 调用、多数 internal error 后盲目重发，每次调用走完整治理门，叠出 2 小时重试风暴；部分写入实际生效造成 SPEC 重复/新旧并存条目（022/023 与 006/007 并存、019/024 并存），串行清理后才恢复 SSOT。用户质问后裁决「需要」固化本协议（ruling 锚 69315135d773725c，2026-12-12T10:55:16Z）。">理由: 2026-12-12 baojs 会话实证：批量并行发出几十份重复 spec_write 调用、多数 internal error 后盲目重发，每次调用走完整治理门，叠出 2 小时重试风暴；部分写入实际生效造成 SPEC 重复/新旧并存条目（022/023 与 006/007 并存、019/024 并存），串行清理后才恢复 SSOT。用户质问后裁决「需要」固化本协议（ruling 锚 69315135d773725c，2026-12-12T10:55:16Z）。</div></section></main>
+</body>
+</html>

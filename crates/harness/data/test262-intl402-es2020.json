@@ -1,0 +1,5007 @@
+{
+ "schema": "baojs-test262-intl402-v1",
+ "revision": "169bb1606b2fa39589677883e833eb5ebf210cd9",
+ "needs_test262_checkout": true,
+ "repository": "https://github.com/tc39/test262",
+ "harness_mode": "official",
+ "execution_modes": [
+  "sloppy",
+  "strict-injected"
+ ],
+ "expected_source": "test262 frontmatter negative/flags at the pinned revision",
+ "selection_note": "Cases are every regular .js test file under test/intl402 at the pinned revision (3413 files, sorted lexicographically). Exclusion rules: 0 _FIXTURE files, 0 non-JS files. Paths are root-relative (`test/intl402/...`) to match test262-smoke.json and `--test262-root` path joining.",
+ "host_note": "Same official harness contract as test262-smoke.json: harness/assert.js and harness/sta.js are evaluated in a shared realm, then every frontmatter `includes` entry is read from `<test262-root>/harness/` in listed order. All 9 distinct includes referenced by test/intl402 exist in the pinned checkout's harness directory. Unsupported flags/features and unavailable host APIs are reported as unsupported categories, never as passing cases.",
+ "note": "At the pinned revision, test/intl402 frontmatter declares no `flags` and no `negative` phases, so all 3,413 cases enter the positive path and are attributed per case (positive=3413, parse_negative=0, negative_runtime=0). The runner never fabricates passes.",
+ "counts": {
+  "total": 1245,
+  "positive": 1245,
+  "parse_negative": 0,
+  "negative_runtime": 0,
+  "excluded_fixture": 0,
+  "excluded_non_js": 0
+ },
+ "parse_negative_scope": "parser-only",
+ "native_assert_bridge": false,
+ "cases": [
+  {
+   "path": "test/intl402/Array/prototype/toLocaleString/calls-toLocaleString-number-elements.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Array/prototype/toLocaleString/invoke-element-tolocalestring.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/default-options-object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/returns-same-results-as-NumberFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/taint-Intl-NumberFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/this-value-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/BigInt/prototype/toLocaleString/throws-same-exceptions-as-NumberFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/constructor-options-throwing-getters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/default-options-object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/ignore-invalid-unicode-ext-values.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/instance-proto-and-extensible.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/legacy-regexp-statics-not-modified.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/missing-unicode-ext-value-defaults-to-true.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/numeric-and-caseFirst.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/proto-from-ctor-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/bound-to-collator-instance.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/canonically-equivalent-strings.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/compare-function-builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/compare-function-length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/compare-function-name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/compare-function-property-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/ignorePunctuation.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/non-normative-basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/non-normative-phonebook.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/non-normative-sensitivity.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/compare/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/constructor/value.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/ignorePunctuation-default.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/ignorePunctuation-not-default.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/resolved-case-first-unicode-extensions-and-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/resolved-collation-unicode-extensions-and-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/resolvedOptions/resolved-numeric-unicode-extensions-and-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/this-value-collator-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/this-value-not-collator.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/toStringTag/toString-changed-tag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/toStringTag/toString-removed-tag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/toStringTag/toString.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/prototype/toStringTag/toStringTag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/subclassing.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/supportedLocalesOf/basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/supportedLocalesOf/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/supportedLocalesOf/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/supportedLocalesOf/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/supportedLocalesOf/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/supportedLocalesOf/taint-Object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/taint-Object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/test-option-ignorePunctuation.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/test-option-localeMatcher.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/test-option-numeric-and-caseFirst.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/test-option-sensitivity.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/test-option-usage.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/this-value-ignored.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/unicode-ext-seq-in-private-tag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/unicode-ext-seq-with-attribute.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/unicode-ext-value-collation.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Collator/usage-de.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/returns-same-results-as-DateTimeFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/taint-Intl-DateTimeFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/this-value-invalid-date.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/this-value-non-date.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/throws-same-exceptions-as-DateTimeFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/toLocaleDateString/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/toLocaleDateString/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/toLocaleString/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/toLocaleString/default-options-object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/toLocaleString/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/toLocaleTimeString/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Date/prototype/toLocaleTimeString/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/canonicalize-calendar.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/canonicalize-timezone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/canonicalize-utc-timezone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/casing-numbering-system-calendar-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-calendar-numberingSystem-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-default-value.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-invalid-offset-timezone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-no-instanceof.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-calendar-future-fallback.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-calendar-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-calendar-islamic-fallback.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-dateStyle-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-dateStyle-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-dayPeriod-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-dayPeriod-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-fractionalSecondDigits-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-fractionalSecondDigits-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-invalid-explicit-components.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-numberingSystem-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-style-conflict.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-throwing-getters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-timeStyle-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-timeStyle-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-timeZoneName-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-timeZoneName-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/constructor-options-toobject.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/date-time-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/default-options-object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/ignore-invalid-unicode-ext-values.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/instance-proto-and-extensible.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/intl-legacy-constructed-symbol-on-unwrap.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/intl-legacy-constructed-symbol-property.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/intl-legacy-constructed-symbol.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/legacy-regexp-statics-not-modified.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/numbering-system-calendar-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/offset-timezone-no-unicode-minus-sign.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/proto-from-ctor-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/constructor/value.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/bound-to-datetimeformat-instance.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/date-constructor-not-called.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/dayPeriod-long-en.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/dayPeriod-narrow-en.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/dayPeriod-short-en.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/exotic-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/format-function-builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/format-function-length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/format-function-name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/format-function-property-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/fractionalSecondDigits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/german-weekday-no-year.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/no-instanceof.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/numbering-system.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/offset-timezone-gmt-same.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/proleptic-gregorian-calendar.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/related-year-zh.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/taint-Object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-objects-format-weekday-long.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-objects-format-with-era.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-objects-ignore-timezone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-objects-no-time-clip-non-latin-numerals.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-objects-no-time-clip-weekday.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-objects-no-time-clip.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-objects-not-overlapping-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-objects-resolved-time-zone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-plaindate-formatting-datetime-style.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-plaindate-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-plaindatetime-formatting-datetime-style.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-plaindatetime-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-plainmonthday-formatting-datetime-style.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-plainmonthday-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-plaintime-formatting-datetime-style.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-plaintime-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-plainyearmonth-formatting-datetime-style.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-plainyearmonth-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/temporal-zoneddatetime-not-supported.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/throws-value-non-finite.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/time-clip-near-time-boundaries.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/time-clip-to-integer.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/format/timedatestyle-en.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/argument-date-string.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/argument-near-time-boundaries.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/argument-to-integer.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/argument-tonumber-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/date-is-infinity-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/date-is-nan-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/date-same-returns-single-date.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/date-undefined-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/date-x-greater-than-y-not-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/fails-on-distinct-temporal-types.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/fractionalSecondDigits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-objects-format-with-era.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-objects-ignore-timezone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-objects-no-time-clip-weekday.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-objects-no-time-clip.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-objects-not-overlapping-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-objects-resolved-time-zone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-objects-throws-with-different-calendars.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-plaindate-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-plaindatetime-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-plainmonthday-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-plaintime-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-plainyearmonth-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/temporal-zoneddatetime-not-supported.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/this-bad-object.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/this-is-not-object-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRange/to-datetime-formattable-with-different-arg-kinds.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/argument-date-string.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/argument-near-time-boundaries.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/argument-to-integer.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/argument-tonumber-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/chinese-calendar-dates.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/dangi-calendar-dates.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/date-is-infinity-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/date-is-nan-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/date-same-returns-single-date.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/date-undefined-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/date-x-greater-than-y-not-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/fails-on-distinct-temporal-types.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/fractionalSecondDigits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/pattern-on-calendar.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-objects-format-with-era.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-objects-ignore-timezone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-objects-no-time-clip-weekday.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-objects-no-time-clip.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-objects-not-overlapping-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-objects-resolved-time-zone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-objects-throws-typeerror-with-dissimilar-types.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-objects-throws-with-different-calendars.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-plaindate-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-plaindatetime-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-plainmonthday-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-plaintime-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-plainyearmonth-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/temporal-zoneddatetime-not-supported.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/this-bad-object.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/this-is-not-object-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatRangeToParts/to-datetime-formattable-with-different-arg-kinds.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/chinese-calendar-dates.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/compare-to-temporal-lunisolar.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/compare-to-temporal.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/dangi-calendar-dates.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/date-constructor-not-called.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/date-is-infinity-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/date-is-nan-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/dayPeriod-long-en.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/dayPeriod-narrow-en.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/dayPeriod-short-en.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/era.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/formatToParts.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/fractionalSecondDigits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/lunisolar-leap-months.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/main.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/offset-timezone-correct.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/pattern-on-calendar.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/related-year-zh.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/related-year.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/return-abrupt-tonumber-date.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-objects-format-with-era.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-objects-ignore-timezone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-objects-no-time-clip-weekday.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-objects-no-time-clip.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-objects-not-overlapping-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-objects-resolved-time-zone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-plaindate-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-plaindatetime-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-plainmonthday-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-plaintime-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-plainyearmonth-formatting-timezonename.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/temporal-zoneddatetime-not-supported.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/this-has-not-internal-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/this-is-not-object-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/time-clip-near-time-boundaries.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/formatToParts/time-clip-to-integer.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/calendar.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/hourCycle-dateStyle.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/hourCycle-default.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/hourCycle-timeStyle.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/hourCycle.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/no-instanceof.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/offset-timezone-basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/offset-timezone-change.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/order-dayPeriod.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/order-fractionalSecondDigits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/order-style.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/resolved-calendar-unicode-extensions-and-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/resolved-hour-cycle-unicode-extensions-and-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/resolved-locale-with-hc-unicode.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/resolvedOptions/resolved-numbering-system-unicode-extensions-and-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/this-value-datetimeformat-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/this-value-not-datetimeformat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/toStringTag/toString-changed-tag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/toStringTag/toString-removed-tag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/toStringTag/toString.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/prototype/toStringTag/toStringTag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/required-date-time-formats.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/subclassing.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/supportedLocalesOf/basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/supportedLocalesOf/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/supportedLocalesOf/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/supportedLocalesOf/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/supportedLocalesOf/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/supportedLocalesOf/taint-Object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/taint-Object-prototype-date-time-components.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/taint-Object-prototype-dayPeriod.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/taint-Object-prototype-fractionalSecondDigits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/taint-Object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/test-option-date-time-components.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/test-option-formatMatcher.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/test-option-hour12.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/test-option-localeMatcher.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/this-value-ignored.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/timezone-case-insensitive.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/timezone-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/timezone-legacy-non-iana.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/timezone-not-canonicalized.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DateTimeFormat/timezone-utc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/ctor-custom-get-prototype-poison-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/ctor-custom-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/ctor-default-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/instance-extensible.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/locales-invalid-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/locales-length-poison-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/locales-length-tolength-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/locales-symbol-length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-fallback-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-fallback-invalid-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-fallback-toString-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-fallback-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-getoptionsobject.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-languagedisplay-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-languagedisplay-invalid-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-languagedisplay-toString-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-languagedisplay-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-localeMatcher-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-localeMatcher-invalid-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-localeMatcher-toString-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-localeMatcher-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-null-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-random-properties-unchecked.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-style-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-style-invalid-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-style-toString-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-style-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-type-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-type-invalid-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-type-toString-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/options-type-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/proto-from-ctor-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/proto.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/Symbol.toStringTag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/of/type-calendar-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/of/type-calendar-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/of/type-datetimefield-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/of/type-datetimefield-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/of/type-language-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/of/type-language-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/of/type-region-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/default-option-values.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/option-fallback.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/option-languagedisplay.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/option-style.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/option-type.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/return-object.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/this-not-object-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/prototype/resolvedOptions/this-object-lacks-internal-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/DisplayNames/undefined-newtarget-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/FallbackSymbol/description.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/FallbackSymbol/per-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/Locale-object.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/canonicalized-tags.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/canonicalized-unicode-ext-seq.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/complex-language-subtag-replacement.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/complex-region-subtag-replacement.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/descriptor.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/duplicates.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/elements-not-reordered.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/error-cases.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/get-locale.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/getCanonicalLocales.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/grandfathered.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/has-property.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/invalid-tags.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/locales-is-not-a-string.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/main.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/non-iana-canon.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/overriden-arg-length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/overriden-push.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/preferred-grandfathered.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/preferred-variant.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/returned-object-is-an-array.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/returned-object-is-mutable.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/to-string.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/transformed-ext-canonical.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/transformed-ext-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/transformed-ext-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/unicode-ext-canonicalize-calendar.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/unicode-ext-canonicalize-col-strength.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/unicode-ext-canonicalize-measurement-system.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/unicode-ext-canonicalize-region.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/unicode-ext-canonicalize-subdivision.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/unicode-ext-canonicalize-timezone.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/unicode-ext-canonicalize-yes-to-true.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/unicode-ext-key-with-digit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/getCanonicalLocales/weird-cases.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/calendars-accepted-by-DateTimeFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/calendars-accepted-by-DisplayNames.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/calendars-required-by-intl-era-monthcode.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/calendars.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/coerced-to-string.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/collations-accepted-by-Collator.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/collations.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/currencies-accepted-by-DisplayNames.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/currencies-accepted-by-NumberFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/currencies.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/invalid-key.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/numberingSystems-accepted-by-DateTimeFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/numberingSystems-accepted-by-NumberFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/numberingSystems-accepted-by-RelativeTimeFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/numberingSystems-with-simple-digit-mappings.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/numberingSystems.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/timeZones-accepted-by-DateTimeFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/timeZones-include-non-continental.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/timeZones.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/units-accepted-by-NumberFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/supportedValuesOf/units.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/toStringTag/toString.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Intl/toStringTag/toStringTag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/locales-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/locales-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/newtarget-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/options-getoptionsobject.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/options-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/options-localeMatcher-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/options-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/options-style-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/options-style-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/options-throwing-getters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/options-type-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/options-type-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/options-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/proto-from-ctor-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/constructor/subclassing.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/locales-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/options-localeMatcher-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/options-null.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/options-toobject.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/options-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/constructor/supportedLocalesOf/result-type.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/instance/extensibility.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/instance/prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/en-us-default.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/en-us-disjunction.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/en-us-narrow.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/en-us-short.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/en-us-unit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/es-es-long.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/es-es-narrow.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/es-es-short.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/iterable-getiterator-throw.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/iterable-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/iterable-iteratorclose.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/iterable-iteratorstep-throw.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/iterable-iteratorvalue-throw.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/iterable-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/iterable.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/format/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/en-us-default.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/en-us-disjunction.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/en-us-narrow.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/en-us-short.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/en-us-unit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/es-es-long.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/es-es-narrow.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/es-es-short.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/iterable-getiterator-throw.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/iterable-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/iterable-iteratorclose.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/iterable-iteratorstep-throw.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/iterable-iteratorvalue-throw.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/iterable-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/iterable.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/formatToParts/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/resolvedOptions/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/resolvedOptions/caching.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/resolvedOptions/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/resolvedOptions/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/resolvedOptions/order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/resolvedOptions/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/resolvedOptions/type.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/toStringTag/toString.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/ListFormat/prototype/toStringTag/toStringTag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/canonicalize-locale-list-take-locale.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-apply-options-canonicalizes-twice.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-getter-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-locale-object.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-newtarget-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-non-iana-canon.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-calendar-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-calendar-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-canonicalized.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-casefirst-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-casefirst-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-collation-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-collation-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-firstDayOfWeek-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-firstDayOfWeek-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-hourcycle-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-hourcycle-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-language-grandfathered.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-language-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-language-valid-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-language-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-numberingsystem-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-numberingsystem-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-numeric-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-numeric-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-region-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-region-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-script-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-script-valid-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-script-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-throwing-getters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-variants-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-options-variants-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-parse-twice.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-tag-tostring.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-tag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-unicode-ext-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-unicode-ext-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-unicode-extension-uvalue-true.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/constructor-unicode-extension-uvalue-yes.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/extensions-grandfathered.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/extensions-private.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/function-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/getters-grandfathered.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/getters-missing.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/getters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/instance-extensibility.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/instance.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/invalid-tag-throws-boolean.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/invalid-tag-throws-null.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/invalid-tag-throws-number.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/invalid-tag-throws-symbol.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/invalid-tag-throws-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/invalid-tag-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/likely-subtags-grandfathered.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/likely-subtags.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/proto-from-ctor-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/baseName/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/baseName/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/baseName/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/calendar/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/calendar/canonicalize-case.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/calendar/canonicalize.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/calendar/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/calendar/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/caseFirst/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/caseFirst/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/caseFirst/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/collation/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/collation/canonicalize-case.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/collation/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/collation/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/firstDayOfWeek/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/firstDayOfWeek/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/firstDayOfWeek/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/firstDayOfWeek/valid-id.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/firstDayOfWeek/valid-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCalendars/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCalendars/likely-subtags-region.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCalendars/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCalendars/output-array.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCalendars/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCalendars/region-override.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCalendars/region-priority.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCalendars/subdivision-region.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/collation-keyword.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/collations-supported-by-collator.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/language-subtag-with-more-than-three-letters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/output-array-is-sorted.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/output-array-sorted.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/output-array-values.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/output-array.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/preferred-from-unicode-extension-true-empty.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/preferred-from-unicode-extension.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getCollations/und-language.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getHourCycles/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getHourCycles/language-priority.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getHourCycles/likely-subtags-region.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getHourCycles/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getHourCycles/output-array-values.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getHourCycles/output-array.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getHourCycles/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getHourCycles/region-override.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getHourCycles/region-priority.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getHourCycles/subdivision-region.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getNumberingSystems/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getNumberingSystems/language-subtag-with-more-than-three-letters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getNumberingSystems/lookup-locale-by-prefix.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getNumberingSystems/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getNumberingSystems/output-array.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getNumberingSystems/preferred-from-unicode-extension-true-empty.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getNumberingSystems/preferred-from-unicode-extension.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getNumberingSystems/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getNumberingSystems/selected-outputs.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getNumberingSystems/unsupported-defaults-to-latn.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/language-subtag-with-more-than-three-letters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/output-object-keys.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/output-object.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/script-metadata-rtl-is-unknown.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/script-metadata-unlisted-language-script-is-rtl.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/script-subtag-missing.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/script-subtag-present.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTextInfo/script-unregistered-or-privateuse.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTimeZones/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTimeZones/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTimeZones/output-array-sorted.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTimeZones/output-array-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTimeZones/output-array.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getTimeZones/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/firstDay-by-id.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/firstDay-by-option.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/likely-subtags-region.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/output-object-keys.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/output-object.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/region-override.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/region-priority.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/getWeekInfo/subdivision-region.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/hourCycle/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/hourCycle/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/hourCycle/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/language/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/language/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/language/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/maximize/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/maximize/language-subtag-with-more-than-three-letters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/maximize/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/maximize/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/maximize/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/minimize/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/minimize/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/minimize/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/minimize/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/minimize/removing-likely-subtags-first-adds-likely-subtags.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/numberingSystem/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/numberingSystem/canonicalize-case.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/numberingSystem/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/numberingSystem/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/numeric/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/numeric/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/numeric/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/region/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/region/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/region/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/script/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/script/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/script/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/toString/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/toString/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/toStringTag/toString-removed-tag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/toStringTag/toString.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/toStringTag/toStringTag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/variants/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/variants/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/prototype/variants/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/reject-duplicate-variants-in-tlang.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/reject-duplicate-variants.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Locale/subclassing.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Number/prototype/toLocaleString/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Number/prototype/toLocaleString/default-options-object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Number/prototype/toLocaleString/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Number/prototype/toLocaleString/returns-same-results-as-NumberFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Number/prototype/toLocaleString/taint-Intl-NumberFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Number/prototype/toLocaleString/this-number-value.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Number/prototype/toLocaleString/throws-same-exceptions-as-NumberFormat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/casing-numbering-system-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-compactDisplay-compact.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-compactDisplay-no-compact.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-default-value.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-locales-arraylike.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-locales-get-tostring.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-locales-hasproperty.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-locales-string.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-locales-toobject.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-no-instanceof.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-notation.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-option-read-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-options-numberingSystem-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-options-roundingMode-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-options-throwing-getters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-options-toobject.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-roundingIncrement-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-roundingIncrement.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-signDisplay-negative.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-signDisplay.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-trailingZeroDisplay-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-trailingZeroDisplay.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-unit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/constructor-unitDisplay.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/currency-code-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/currency-code-well-formed.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/currency-digits-nonstandard-notation.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/currency-digits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/currencyDisplay-unit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/default-minimum-singificant-digits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/default-options-object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/dft-currency-mnfd-range-check-mxfd.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/fraction-digit-options-read-once.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/ignore-invalid-unicode-ext-values.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/instance-proto-and-extensible.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/intl-legacy-constructed-symbol-on-unwrap.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/intl-legacy-constructed-symbol-property.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/intl-legacy-constructed-symbol.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/legacy-regexp-statics-not-modified.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/numbering-system-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/proto-from-ctor-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/constructor/value.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/bound-to-numberformat-instance.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/default-value.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/engineering-scientific-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/engineering-scientific-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/engineering-scientific-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/engineering-scientific-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/engineering-scientific-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-fraction-digits-precision.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-fraction-digits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-function-builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-function-length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-function-name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-function-property-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-max-min-fraction-significant-digits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-negative-numbers.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-non-finite-numbers.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-1.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-10.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-100.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-1000.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-2.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-20.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-200.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-2000.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-25.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-250.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-2500.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-5.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-50.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-500.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-increment-5000.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-mode-ceil.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-mode-expand.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-mode-floor.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-mode-half-ceil.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-mode-half-even.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-mode-half-expand.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-mode-half-floor.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-mode-half-trunc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-mode-trunc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-priority-auto.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-priority-less-precision.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-rounding-priority-more-precision.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-significant-digits-precision.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-significant-digits-rounding-magnitude.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/format-significant-digits.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/no-instanceof.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/notation-compact-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/notation-compact-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/notation-compact-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/notation-compact-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/notation-compact-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/numbering-systems.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/percent-formatter.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-currency-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-currency-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-currency-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-currency-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-currency-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-negative-currency-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-negative-currency-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-negative-currency-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-negative-currency-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-negative-currency-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-negative-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-negative-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-negative-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-negative-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-negative-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-rounding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/signDisplay-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/this-value-not-numberformat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/unit-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/unit-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/unit-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/unit-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/unit-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/units-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/units.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/useGrouping-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/useGrouping-en-IN.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/useGrouping-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/useGrouping-extended-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/useGrouping-extended-en-IN.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/useGrouping-extended-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/value-arg-coerced-to-number.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/value-decimal-string.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/format/value-tonumber.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/argument-to-Intlmathematicalvalue-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/invoked-as-func.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/nan-arguments-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/pt-PT.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/undefined-arguments-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRange/x-greater-than-y-not-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRangeToParts/argument-to-Intlmathematicalvalue-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRangeToParts/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRangeToParts/en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRangeToParts/invoked-as-func.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRangeToParts/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRangeToParts/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRangeToParts/nan-arguments-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRangeToParts/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRangeToParts/undefined-arguments-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatRangeToParts/x-greater-than-y-not-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/default-parameter.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/engineering-scientific-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/engineering-scientific-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/engineering-scientific-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/engineering-scientific-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/engineering-scientific-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/main.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/notation-compact-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/notation-compact-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/notation-compact-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/notation-compact-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/notation-compact-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/percent-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-currency-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-currency-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-currency-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-currency-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-currency-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-negative-currency-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-negative-currency-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-negative-currency-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-negative-currency-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-negative-currency-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-negative-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-negative-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-negative-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-negative-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-negative-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/signDisplay-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/significant-digits-rounding-magnitude-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/this-value-not-numberformat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/unit-de-DE.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/unit-en-US.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/unit-ja-JP.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/unit-ko-KR.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/unit-zh-TW.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/unit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/formatToParts/value-tonumber.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/compactDisplay.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/no-instanceof.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/resolved-numbering-system-unicode-extensions-and-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/return-keys-order-default.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/roundingMode.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/resolvedOptions/this-value-not-numberformat.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/this-value-numberformat-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/toStringTag/configurable.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/prototype/toStringTag/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/significant-digits-options-get-sequence.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/style-unit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/subclassing.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/supportedLocalesOf/basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/supportedLocalesOf/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/supportedLocalesOf/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/supportedLocalesOf/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/supportedLocalesOf/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/supportedLocalesOf/taint-Object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/taint-Object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/test-option-currency.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/test-option-currencyDisplay.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/test-option-localeMatcher.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/test-option-roundingPriority-mixed-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/test-option-roundingPriority.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/test-option-style.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/test-option-useGrouping-extended.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/test-option-useGrouping.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/this-value-ignored.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/throws-for-currency-style-without-currency-option.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/throws-for-maximumFractionDigits-over-limit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/throws-for-maximumFractionDigits-under-limit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/throws-for-minimumFractionDigits-over-limit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/NumberFormat/throws-for-minimumFractionDigits-under-limit.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/can-be-subclassed.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/compactDisplay-undefined-unless-notation-compact.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/constructor-option-read-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/constructor-options-throwing-getters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/default-options-object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/internals.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/notation.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/proto-from-ctor-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/bind.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/builtins.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/constructor/main.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/properties.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/resolvedOptions/builtins.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/resolvedOptions/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/resolvedOptions/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/resolvedOptions/order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/resolvedOptions/plural-categories-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/resolvedOptions/pluralCategories.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/resolvedOptions/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/resolvedOptions/properties.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/resolvedOptions/return-keys-order-default.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/select/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/select/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/select/non-finite.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/select/notation.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/select/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/select/tainting.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/selectRange/argument-tonumber-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/selectRange/default-en-us.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/selectRange/invoked-as-func.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/selectRange/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/selectRange/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/selectRange/nan-arguments-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/selectRange/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/selectRange/undefined-arguments-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/selectRange/x-greater-than-y-not-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/toStringTag/toString-changed-tag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/toStringTag/toString-removed-tag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/toStringTag/toString.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/prototype/toStringTag/toStringTag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/supportedLocalesOf/arguments.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/supportedLocalesOf/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/supportedLocalesOf/main.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/supportedLocalesOf/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/supportedLocalesOf/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/supportedLocalesOf/supportedLocalesOf.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/PluralRules/undefined-newtarget-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/locales-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/locales-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/newtarget-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-localeMatcher-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-numberingSystem-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-numberingSystem-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-numeric-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-numeric-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-proto.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-style-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-style-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-throwing-getters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-toobject-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-toobject.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/options-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/proto-from-ctor-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/constructor/subclassing.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/locales-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/options-localeMatcher-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/options-null.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/options-toobject.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/options-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/constructor/supportedLocalesOf/result-type.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/instance/extensibility.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/instance/prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/en-us-numbering-systems.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/en-us-numeric-always.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/en-us-numeric-auto.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/en-us-style-short.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/pl-pl-style-long.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/pl-pl-style-narrow.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/pl-pl-style-short.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/unit-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/unit-plural.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/value-non-finite.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/value-symbol.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/format/value-tonumber.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/en-us-numeric-always.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/en-us-numeric-auto.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/en-us-style-short.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/pl-pl-style-long.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/pl-pl-style-narrow.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/pl-pl-style-short.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/result-type.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/unit-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/unit-plural.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/value-non-finite.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/value-symbol.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/formatToParts/value-tonumber.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/resolvedOptions/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/resolvedOptions/caching.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/resolvedOptions/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/resolvedOptions/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/resolvedOptions/order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/resolvedOptions/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/resolvedOptions/resolved-numbering-system-unicode-extensions-and-options.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/resolvedOptions/type.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/toStringTag/toString.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/RelativeTimeFormat/prototype/toStringTag/toStringTag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/locales-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/locales-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/newtarget-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-getoptionsobject.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-granularity-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-granularity-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-granularity-toString-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-granularity-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-localeMatcher-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-localeMatcher-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-localeMatcher-toString-abrupt-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-localeMatcher-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-null.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-throwing-getters.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/options-valid-combinations.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/proto-from-ctor-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/constructor/subclassing.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/basic.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/locales-empty.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/locales-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/locales-specific.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/options-localeMatcher-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/options-null.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/options-toobject.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/options-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/constructor/supportedLocalesOf/result-type.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/ctor-custom-get-prototype-poison-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/ctor-custom-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/ctor-default-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/instance/extensibility.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/instance/prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/proto-from-ctor-realm.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/Symbol.toStringTag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/constructor/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/resolvedOptions/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/resolvedOptions/caching.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/resolvedOptions/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/resolvedOptions/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/resolvedOptions/order.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/resolvedOptions/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/resolvedOptions/type-without-lbs.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/branding.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/breakable-input.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/index-throws.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/iswordlike.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/one-index.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/out-of-bound-index.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/unbreakable-input.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/word-iswordlike.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/containing/zero-index.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/name.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/name_of_symbol_iterator.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/nested-next.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/next-inside-next.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/next-mix-with-containing.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/prop-desc.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/segment-grapheme-iterable.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/segment-sentence-iterable.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/segment-tostring.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/segment/segment-word-iterable.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/toStringTag/toString.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/Segmenter/prototype/toStringTag/toStringTag.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/localeCompare/builtin.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/localeCompare/default-options-object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/localeCompare/length.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/localeCompare/missing-arguments-coerced-to-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/localeCompare/return-abrupt-this-value.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/localeCompare/returns-same-results-as-Collator.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/localeCompare/taint-Intl-Collator.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/localeCompare/that-arg-coerced-to-string.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/localeCompare/this-value-coerced-to-string.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/localeCompare/throws-same-exceptions-as-Collator.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/toLocaleLowerCase/capital_I_with_dot.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/toLocaleLowerCase/special_casing_Azeri.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/toLocaleLowerCase/special_casing_Lithuanian.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/toLocaleLowerCase/special_casing_Turkish.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/toLocaleLowerCase/validates-all-locale-identifiers.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/toLocaleUpperCase/special_casing_Azeri.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/toLocaleUpperCase/special_casing_Lithuanian.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/toLocaleUpperCase/special_casing_Turkish.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/String/prototype/toLocaleUpperCase/validates-all-locale-identifiers.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/TypedArray/prototype/toLocaleString/calls-toLocaleString-number-elements.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/constructors-string-and-single-element-array.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/constructors-taint-Object-prototype-2.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/constructors-taint-Object-prototype.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/default-locale-is-canonicalized.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/default-locale-is-supported.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/fallback-locales-are-supported.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/language-tags-canonicalized.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/language-tags-invalid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/language-tags-valid.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/language-tags-with-underscore.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-consistent-with-resolvedOptions.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-default-locale-and-zxx-locale.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-duplicate-elements-removed.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-empty-and-undefined.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-locales-arg-coered-to-object.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-locales-arg-empty-array.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-returned-array-elements-are-not-frozen.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-taint-Array-2.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-taint-Array.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-test-option-localeMatcher.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-throws-if-element-not-string-or-object.js",
+   "area": "intl402"
+  },
+  {
+   "path": "test/intl402/supportedLocalesOf-unicode-extensions-ignored.js",
+   "area": "intl402"
+  }
+ ]
+}
