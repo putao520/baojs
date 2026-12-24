@@ -14,6 +14,8 @@ num-bigint = "=0.4.6"
 # `utf16` enables matching against &[u16] code-unit slices, aligning with
 # JsString's representation (re-added after the 5.x tree churn dropped it).
 regress = { version = "=0.12.0", features = ["utf16"] }
+# @trace REQ-BAOJS-011 FxBuildHasher for own-property tables (stage B slice B1).
+rustc-hash = "=2.1.4"
 
 # @trace REQ-BAOJS-020 exact pin: ECMAScript RegExp execution core.
 # utf16 feature enables matching directly against &[u16] code-unit slices,

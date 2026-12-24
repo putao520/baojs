@@ -1,142 +1,95 @@
-//! Bytecode `Chunk` → Cranelift CLIF → native code (Tier-1 v2).
+//! Bytecode `Chunk` → Cranelift CLIF → native code (Tier-1 v3, stage B).
 //!
-//! @trace REQ-BAOJS-011 Tier-1 baseline JIT compilation.
+//! @trace REQ-BAOJS-011 Tier-1 baseline JIT compilation (stage B).
 //!
 //! # Compilation model
 //!
-//! Tier-1 v2 compiles a chunk's **numeric control flow** into native code
-//! through the stack-map-capable path — `Context::compile` →
-//! `compiled_code().buffer` → `ModuleReloc::from_mach_reloc` →
-//! `JITModule::define_function_bytes` — using the static analysis from
-//! [`crate::jit::cfg`]:
+//! Tier-1 v3 widens the stage-A native set with the slot-resident heap
+//! register model and the native fast-call path (design:
+//! `docs/jit-stage-b-design.md`). A chunk compiles when [`cfg::structural_ok`]
+//! accepts its shape and [`cfg::analyze`] classifies its dataflow; every
+//! instruction in the native set lowers to CLIF (numeric SSA arithmetic as in
+//! stage A, plus constants, locals, cells, upvalues, globals, property and
+//! element access, `MakeFunction`, `NewObject`/`NewArray` and
+//! `Call`/`CallMethod` fast calls). Anything outside the set is a deopt point:
+//! the generated code flushes the live non-resident registers into the frame
+//! register array and returns through `jit_deopt`, and the interpreter resumes
+//! at that instruction.
 //!
-//! *   [`cfg::structural_ok`] rejects chunk shapes that need frame machinery
-//!     the native ABI does not carry (generators, async, handlers, the
-//!     arguments object, mapped parameters, cells on parameters, out-of-range
-//!     registers).
-//! *   [`cfg::analyze`] builds the basic-block CFG, computes the register-kind
-//!     environment at every reachable instruction, classifies every step as
-//!     `Native` or `Deopt`, and verifies that no reachable deopt point leaves
-//!     a **non-flushable** register live (otherwise the chunk is rejected
-//!     wholesale).
-//! *   Instructions the native set covers are lowered to CLIF (arithmetic,
-//!     comparisons, bitwise operators via helpers, `typeof`,
-//!     `Const`/`Move`/`LoadReg`/`StoreReg`/`Pop`, `Jump`/`JumpIf*`, `Return`).
-//! *   Any other instruction is a **deopt point**: before handing control back
-//!     to the interpreter the generated code flushes every flushable register
-//!     into the frame's register array (by static kind), then calls
-//!     `jit_deopt(UnsupportedInstruction, pc)` and returns `-1`; `vm.rs` sets
-//!     `frame.pc = pc` and the interpreter resumes on the same register array.
+//! ## Register model v3
 //!
-//! ## Native instruction set
+//! * **SSA registers** (`cfg::RegKind::is_ssa` kinds: Undefined, Null, Number,
+//!   Boolean) hold an `F64` placeholder in one CLIF variable per bytecode
+//!   register, exactly as in stage A.
+//! * **Slot-resident registers** (`Analysis::slot_resident` — any register
+//!   whose reachable kind is `StringConst`, `Heap` or `Unknown`) keep their
+//!   authoritative `Value` in the frame register array slot. Native writes of
+//!   an SSA-typed value into a resident register *also* write the slot (rule
+//!   W: `set_register` / `set_register_typeof` / `set_const`), so the slot
+//!   never goes stale and no deopt flush is needed for it. Helpers address
+//!   operands by slot index; a non-resident SSA operand passed to a helper is
+//!   first materialised into its own slot (rule M) with the same helpers.
+//! * **Cell locals** route reads/writes through `cell_load`/`cell_store`/
+//!   `cell_init`; their register slot is never authoritative.
 //!
-//! | bytecode | lowering |
-//! |---|---|
-//! | `Const` Number/Boolean/Null/Undefined/String | `f64const` placeholder + static kind |
-//! | `LoadReg` / `Move` / `StoreReg` / `Pop` | register-to-register copy |
-//! | `Binary` Add/Sub/Mul/Div | `fadd`/`fsub`/`fmul`/`fdiv` |
-//! | `Binary` Rem/Pow/BitAnd/BitOr/BitXor/Shl/Shr/UShr | helper call (returns f64) |
-//! | `Binary` Less/LessEq/Greater/GreaterEq | `fcmp` + `select` to 0/1 placeholder |
-//! | `Binary` StrictEq/StrictNe | per-class numeric compare, or constant-folded `typeof`/string compare |
-//! | `Unary` Plus/Minus/BitNot/Void/TypeOf/Not | identity/`fneg`/`to_int32`+`bnot`/NaN/constant/truthiness |
-//! | `Jump` / `JumpIfFalse` / `JumpIfTrue` | `jump` / `brif` on `fcmp(OrderedNotEqual, x, 0)` |
-//! | `Return` / `ReturnUndefined` | box through a helper call and return `0` |
-//!
-//! Anything else (`Call`, `GetGlobal`, property access, `NewObject`, …) is a
-//! deopt point. The chunk still compiles if its dataflow allows flushing every
-//! live register at those points.
-//!
-//! ## Register model
-//!
-//! Each bytecode register becomes one CLIF `F64` variable holding the
-//! **placeholder** of its static [`cfg::RegKind`]:
-//! `Number(n)` → `n`, `Boolean(b)` → `0`/`1`, `Null` → `0.0`,
-//! `Undefined` → `NaN`, `TypeOfTag`/`StringConst` → `0.0` (the value is not
-//! numerically meaningful and can only be consumed by constant-folded
-//! operations), `Unknown` → `NaN`. Entry registers are the declared
-//! parameters (`Number`, verified by the entry guard) followed by `Undefined`.
-//!
-//! ## Frame ABI
+//! ## Frame ABI (10 params)
 //!
 //! ```text
-//! extern "C" fn(registers: *const Value, count: usize, out: *mut Value) -> i32
+//! extern "C" fn(registers: *mut Value, count: usize, out: *mut Value,
+//!               vm: *mut c_void, constants: *const Value, constant_count: usize,
+//!               cells: *const Option<BindingCellRef>, cell_count: usize,
+//!               upvalues: *const BindingCellRef, upvalue_count: usize) -> i32
 //! ```
 //!
-//! * `registers` — the interpreter frame's own `Vec<Value>` register array.
-//!   Native code reads it at entry (parameter loads + entry guard) and writes
-//!   it only on a deopt flush (through `jit_helper_set_register`, an ordinary
-//!   ownership assignment, so every slot still holds a real owned `Value`).
-//! * `out` — uninitialised storage; on success (`return 0`) the boxing helper
-//!   wrote the completion `Value` there with an ownership assignment.
-//! * `-1` — deopt; the `jit_deopt` helper recorded the reason and resume `pc`.
+//! `registers` is the interpreter frame's (or fast-call pooled) register
+//! array, which holds an owned `Value` per slot. `out` receives the owned
+//! completion value on success. Return status: `0` success, `-1` deopt
+//! (`jit_deopt` recorded the resume pc), `-2` pending JS exception stored in
+//! `Vm::jit_pending_error` by the helper that raised it.
 //!
-//! ## Helper-call surface
+//! ## Helper imports
 //!
-//! Imported symbols declared with `Module::declare_function(Linkage::Import)`
-//! and resolved at `finalize_definitions` time (names in [`symbols`]):
+//! Every runtime helper is declared from one table ([`HELPERS`]): the symbol
+//! name (`baojs_jit_<helper>`), the Rust function in [`crate::jit::helpers`],
+//! and the CLIF parameter/return types. Fallible helpers return `i32`; every
+//! call site branches `ok / -1 deopt (flush + jit_deopt(pc)) / -2 return -2`.
+//! Helpers that allocate (`new_object`, `new_array`, `make_function`) mirror
+//! the interpreter arms including `maybe_collect_garbage`; GC safety holds
+//! because heap values only live in register slots (owned, GC-rooted) and
+//! helpers never retain raw values past a call.
 //!
-//! * `baojs_jit_check_entry(registers, count) -> i32` /
-//!   `baojs_jit_check_entry_params(registers, count, params) -> i32` — entry
-//!   invariant guard (fresh frame, or first `params` numbers + rest undefined).
-//! * `baojs_jit_param_number(registers, index) -> f64` — parameter read after
-//!   the guard certified it is a `Number`.
-//! * `baojs_jit_box_number(out, f64)` / `baojs_jit_box_boolean(out, i32)` /
-//!   `baojs_jit_box_null(out)` / `baojs_jit_box_undefined(out)` —
-//!   ownership-assigning box writes.
-//! * `baojs_jit_to_int32(f64) -> i32`, `baojs_jit_rem`/`pow`/`bit_and`/
-//!   `bit_or`/`bit_xor`/`shl`/`shr`/`ushr` `(f64, f64) -> f64` — numeric
-//!   operators Cranelift has no instruction (or no matching JS semantics) for.
-//! * `baojs_jit_set_register(registers, slot: usize, value: f64, kind: i32)` —
-//!   deopt flush write; `kind` is 0 undefined / 1 null / 2 number / 3 boolean.
-//! * `baojs_jit_deopt(status, resume_pc) -> i32` — records the pending deopt
-//!   and returns `-1`.
+//! # Codegen settings
 //!
-//! No helper allocates, mutates the heap, or can trigger a collection, so no
-//! GC safepoint exists inside native code (see `jit/mod.rs` GC contract).
+//! `opt_level = "speed"` (the cranelift 0.130.2 default is `"none"`, which
+//! disables the egraph pass), `use_colocated_libcalls = false`,
+//! `is_pic = false` (required by `JITModule`).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use baojs_bytecode::{BinaryOp, Chunk, Constant, Instruction, UnaryOp};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, UserFuncName, Value, types};
+use cranelift_codegen::ir::{
+    AbiParam, Block, BlockArg, FuncRef, InstBuilder, StackSlotData, StackSlotKind, UserFuncName,
+    Value, types,
+};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, isa::OwnedTargetIsa};
 use cranelift_control::ControlPlane;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc, default_libcall_names};
+use num_bigint::{BigInt, Sign};
 
 use crate::jit::cfg;
 use crate::jit::cfg::{Analysis, RegKind, StepAction};
 use crate::jit::deopt::DeoptReason;
 use crate::jit::helpers as helper_fns;
-
-/// Symbol names of the JIT helper imports. Single source for both the
-/// `JITBuilder::symbol` registration and the `declare_function` declarations.
-pub(crate) mod symbols {
-    pub const CHECK_ENTRY: &str = "baojs_jit_check_entry";
-    pub const CHECK_ENTRY_PARAMS: &str = "baojs_jit_check_entry_params";
-    pub const PARAM_NUMBER: &str = "baojs_jit_param_number";
-    pub const BOX_NUMBER: &str = "baojs_jit_box_number";
-    pub const BOX_BOOLEAN: &str = "baojs_jit_box_boolean";
-    pub const BOX_NULL: &str = "baojs_jit_box_null";
-    pub const BOX_UNDEFINED: &str = "baojs_jit_box_undefined";
-    pub const TO_INT32: &str = "baojs_jit_to_int32";
-    pub const REM: &str = "baojs_jit_rem";
-    pub const POW: &str = "baojs_jit_pow";
-    pub const BIT_AND: &str = "baojs_jit_bit_and";
-    pub const BIT_OR: &str = "baojs_jit_bit_or";
-    pub const BIT_XOR: &str = "baojs_jit_bit_xor";
-    pub const SHL: &str = "baojs_jit_shl";
-    pub const SHR: &str = "baojs_jit_shr";
-    pub const USHR: &str = "baojs_jit_ushr";
-    pub const SET_REGISTER: &str = "baojs_jit_set_register";
-    pub const DEOPT: &str = "baojs_jit_deopt";
-}
+use crate::string::JsString;
 
 /// Opaque handle to a compiled native chunk. `entry` is valid while the owning
 /// [`JitCompiler`] lives (the module's memory provider frees on drop).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct JitCode {
     /// Raw entry-point address of the compiled chunk.
     pub entry: usize,
@@ -144,6 +97,10 @@ pub struct JitCode {
     pub register_count: usize,
     /// Stable identity of the chunk within its owning compiler.
     pub chunk_id: u32,
+    /// Preboxed chunk constants indexed by `ConstantIndex`. Owned here so the
+    /// `constants` pointer stays valid for the lifetime of the tier state
+    /// (`JitCode` lives in `JitRuntime`, which outlives every native frame).
+    pub constants: Rc<[crate::value::Value]>,
 }
 
 impl JitCode {
@@ -153,30 +110,51 @@ impl JitCode {
             entry: 0,
             register_count: 0,
             chunk_id: u32::MAX,
+            constants: Rc::from(Vec::new()),
         }
     }
 
-    /// The typed entry pointer of the frame ABI documented at module level.
+    /// The typed entry pointer of the 10-parameter frame ABI documented at
+    /// module level.
     ///
     /// # Safety
     ///
     /// The pointer is only callable while the [`JitCompiler`] that produced it
     /// is alive; `registers` must point to `register_count` initialised
-    /// `Value`s for the duration of the call; `out` must point to uninitialised
-    /// storage the callee may write.
+    /// `Value`s for the duration of the call; `out` must point to
+    /// uninitialised storage the callee may write on success; `vm` must be the
+    /// owning `Vm` (or null in unit tests that never reach VM helpers);
+    /// `constants`/`cells`/`upvalues` must stay valid for the call duration.
     pub unsafe fn entry_fn(
         self,
-    ) -> unsafe extern "C" fn(*const crate::value::Value, usize, *mut crate::value::Value) -> i32
-    {
+    ) -> unsafe extern "C" fn(
+        *mut crate::value::Value,
+        usize,
+        *mut crate::value::Value,
+        *mut std::ffi::c_void,
+        *const crate::value::Value,
+        usize,
+        *const Option<crate::value::BindingCellRef>,
+        usize,
+        *const crate::value::BindingCellRef,
+        usize,
+    ) -> i32 {
         // SAFETY: fn pointer and usize have the same representation on every
         // supported host; validity is the caller's contract.
         unsafe {
             std::mem::transmute::<
                 usize,
                 unsafe extern "C" fn(
-                    *const crate::value::Value,
+                    *mut crate::value::Value,
                     usize,
                     *mut crate::value::Value,
+                    *mut std::ffi::c_void,
+                    *const crate::value::Value,
+                    usize,
+                    *const Option<crate::value::BindingCellRef>,
+                    usize,
+                    *const crate::value::BindingCellRef,
+                    usize,
                 ) -> i32,
             >(self.entry)
         }
@@ -213,355 +191,368 @@ impl std::fmt::Display for JitCompileError {
     }
 }
 
-/// Static coverage analysis for Tier-1 v2.
+/// Static coverage analysis for Tier-1 v3.
 ///
 /// Returns `true` exactly when [`JitCompiler::compile_chunk`] accepts the
 /// chunk: the structural gate passes and the register-kind dataflow analysis
-/// succeeds (every deopt point has only flushable live registers). See
-/// [`crate::jit::cfg`] for the analysis rules.
+/// succeeds. See [`crate::jit::cfg`] for the analysis rules.
 pub fn chunk_shape_supported(chunk: &Chunk) -> bool {
     cfg::chunk_supported(chunk)
 }
 
-/// The Tier-1 compiler: owns one Cranelift `JITModule`, the reusable
-/// `Context`/`FunctionBuilderContext`, the declared helper imports, and the
-/// compiled-code registry.
+/// CLIF parameter kinds of the imported runtime helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PType {
+    /// Pointer-sized (`pointer_type`): every `*mut`/`*const`/`usize` parameter.
+    Ptr,
+    /// `types::I32`: `i32`/`u32` parameters (op codes, tags, function indexes).
+    I32,
+    /// `types::F64`: `f64` parameters.
+    F64,
+}
+
+use PType::{F64 as PF64, I32 as PI32, Ptr as PPtr};
+
+/// The imported-helper table: `(name, CLIF params, CLIF return)`. Parameter
+/// order is the CLIF call order and matches the Rust signature order of
+/// `jit_helper_<name>` in [`crate::jit::helpers`] exactly (single source; a
+/// mismatch fails at link/finalize time, never silently).
+static HELPERS: &[(&str, &[PType], Option<PType>)] = &[
+    ("check_entry", &[PPtr, PPtr], Some(PI32)),
+    ("check_entry_params", &[PPtr, PPtr, PPtr], Some(PI32)),
+    ("param_number", &[PPtr, PPtr], Some(PF64)),
+    ("box_number", &[PPtr, PF64], None),
+    ("box_boolean", &[PPtr, PI32], None),
+    ("box_null", &[PPtr], None),
+    ("box_undefined", &[PPtr], None),
+    ("to_int32", &[PF64], Some(PI32)),
+    ("rem", &[PF64, PF64], Some(PF64)),
+    ("pow", &[PF64, PF64], Some(PF64)),
+    ("bit_and", &[PF64, PF64], Some(PF64)),
+    ("bit_or", &[PF64, PF64], Some(PF64)),
+    ("bit_xor", &[PF64, PF64], Some(PF64)),
+    ("shl", &[PF64, PF64], Some(PF64)),
+    ("shr", &[PF64, PF64], Some(PF64)),
+    ("ushr", &[PF64, PF64], Some(PF64)),
+    ("set_register", &[PPtr, PPtr, PF64, PI32], None),
+    ("deopt", &[PI32, PI32], Some(PI32)),
+    ("slot_copy", &[PPtr, PPtr, PPtr], None),
+    ("set_const", &[PPtr, PPtr, PPtr, PPtr], None),
+    ("truthy", &[PPtr, PPtr], Some(PI32)),
+    ("return_slot", &[PPtr, PPtr, PPtr], None),
+    ("set_register_typeof", &[PPtr, PPtr, PI32], None),
+    ("box_slot_number", &[PPtr, PPtr, PF64], None),
+    ("get_upvalue", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("set_upvalue", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("cell_load", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("cell_store", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("cell_init", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("cell_to_number", &[PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("slot_to_number", &[PPtr, PPtr, PPtr], Some(PI32)),
+    (
+        "reset_lexical",
+        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
+        Some(PI32),
+    ),
+    ("local_init", &[PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("local_initialized", &[PPtr, PPtr], Some(PI32)),
+    ("box_typeof", &[PPtr, PI32], None),
+    ("slot_to_f64", &[PPtr, PPtr, PI32, PPtr], Some(PI32)),
+    ("get_global", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    (
+        "get_global_or_undefined",
+        &[PPtr, PPtr, PPtr, PPtr, PPtr],
+        Some(PI32),
+    ),
+    ("typeof_global", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("make_function", &[PPtr, PPtr, PPtr, PI32], Some(PI32)),
+    ("new_object", &[PPtr, PPtr, PPtr], Some(PI32)),
+    ("new_array", &[PPtr, PPtr, PPtr, PI32], Some(PI32)),
+    (
+        "get_prop",
+        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
+        Some(PI32),
+    ),
+    (
+        "set_prop",
+        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
+        Some(PI32),
+    ),
+    (
+        "define_prop",
+        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
+        Some(PI32),
+    ),
+    ("get_elem", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("set_elem", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("to_property_key", &[PPtr, PPtr, PPtr], Some(PI32)),
+    ("add", &[PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("binary", &[PPtr, PPtr, PI32, PPtr, PPtr], Some(PI32)),
+    ("unary", &[PPtr, PPtr, PI32, PPtr], Some(PI32)),
+    ("call", &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    (
+        "call_method",
+        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
+        Some(PI32),
+    ),
+];
+
+/// The registered symbol name of a helper (`baojs_jit_<helper>`).
+fn helper_symbol(name: &str) -> String {
+    format!("baojs_jit_{name}")
+}
+
+/// The raw address of a helper function, resolved from its table name.
+fn helper_address(name: &str) -> *const u8 {
+    match name {
+        "check_entry" => helper_fns::jit_helper_check_entry as *const () as *const u8,
+        "check_entry_params" => helper_fns::jit_helper_check_entry_params as *const () as *const u8,
+        "param_number" => helper_fns::jit_helper_param_number as *const () as *const u8,
+        "box_number" => helper_fns::jit_helper_box_number as *const () as *const u8,
+        "box_boolean" => helper_fns::jit_helper_box_boolean as *const () as *const u8,
+        "box_null" => helper_fns::jit_helper_box_null as *const () as *const u8,
+        "box_undefined" => helper_fns::jit_helper_box_undefined as *const () as *const u8,
+        "to_int32" => helper_fns::jit_helper_to_int32 as *const () as *const u8,
+        "rem" => helper_fns::jit_helper_rem as *const () as *const u8,
+        "pow" => helper_fns::jit_helper_pow as *const () as *const u8,
+        "bit_and" => helper_fns::jit_helper_bit_and as *const () as *const u8,
+        "bit_or" => helper_fns::jit_helper_bit_or as *const () as *const u8,
+        "bit_xor" => helper_fns::jit_helper_bit_xor as *const () as *const u8,
+        "shl" => helper_fns::jit_helper_shl as *const () as *const u8,
+        "shr" => helper_fns::jit_helper_shr as *const () as *const u8,
+        "ushr" => helper_fns::jit_helper_ushr as *const () as *const u8,
+        "set_register" => helper_fns::jit_helper_set_register as *const () as *const u8,
+        "deopt" => crate::jit::deopt::jit_deopt as *const () as *const u8,
+        "slot_copy" => helper_fns::jit_helper_slot_copy as *const () as *const u8,
+        "set_const" => helper_fns::jit_helper_set_const as *const () as *const u8,
+        "truthy" => helper_fns::jit_helper_truthy as *const () as *const u8,
+        "return_slot" => helper_fns::jit_helper_return_slot as *const () as *const u8,
+        "set_register_typeof" => {
+            helper_fns::jit_helper_set_register_typeof as *const () as *const u8
+        }
+        "box_slot_number" => helper_fns::jit_helper_box_slot_number as *const () as *const u8,
+        "get_upvalue" => helper_fns::jit_helper_get_upvalue as *const () as *const u8,
+        "set_upvalue" => helper_fns::jit_helper_set_upvalue as *const () as *const u8,
+        "cell_load" => helper_fns::jit_helper_cell_load as *const () as *const u8,
+        "cell_store" => helper_fns::jit_helper_cell_store as *const () as *const u8,
+        "cell_init" => helper_fns::jit_helper_cell_init as *const () as *const u8,
+        "cell_to_number" => helper_fns::jit_helper_cell_to_number as *const () as *const u8,
+        "slot_to_number" => helper_fns::jit_helper_slot_to_number as *const () as *const u8,
+        "reset_lexical" => helper_fns::jit_helper_reset_lexical as *const () as *const u8,
+        "local_init" => helper_fns::jit_helper_local_init as *const () as *const u8,
+        "local_initialized" => helper_fns::jit_helper_local_initialized as *const () as *const u8,
+        "box_typeof" => helper_fns::jit_helper_box_typeof as *const () as *const u8,
+        "slot_to_f64" => helper_fns::jit_helper_slot_to_f64 as *const () as *const u8,
+        "get_global" => helper_fns::jit_helper_get_global as *const () as *const u8,
+        "get_global_or_undefined" => {
+            helper_fns::jit_helper_get_global_or_undefined as *const () as *const u8
+        }
+        "typeof_global" => helper_fns::jit_helper_typeof_global as *const () as *const u8,
+        "make_function" => helper_fns::jit_helper_make_function as *const () as *const u8,
+        "new_object" => helper_fns::jit_helper_new_object as *const () as *const u8,
+        "new_array" => helper_fns::jit_helper_new_array as *const () as *const u8,
+        "get_prop" => helper_fns::jit_helper_get_prop as *const () as *const u8,
+        "set_prop" => helper_fns::jit_helper_set_prop as *const () as *const u8,
+        "define_prop" => helper_fns::jit_helper_define_prop as *const () as *const u8,
+        "get_elem" => helper_fns::jit_helper_get_elem as *const () as *const u8,
+        "set_elem" => helper_fns::jit_helper_set_elem as *const () as *const u8,
+        "to_property_key" => helper_fns::jit_helper_to_property_key as *const () as *const u8,
+        "add" => helper_fns::jit_helper_add as *const () as *const u8,
+        "binary" => helper_fns::jit_helper_binary as *const () as *const u8,
+        "unary" => helper_fns::jit_helper_unary as *const () as *const u8,
+        "call" => helper_fns::jit_helper_call as *const () as *const u8,
+        "call_method" => helper_fns::jit_helper_call_method as *const () as *const u8,
+        other => unreachable!("helper table entry without a registered symbol: {other}"),
+    }
+}
+
+/// Builds the CLIF signature of one helper from its [`PType`] table entry.
+fn helper_signature(
+    module: &JITModule,
+    params: &[PType],
+    ret: Option<PType>,
+) -> cranelift_codegen::ir::Signature {
+    let pointer = module.target_config().pointer_type();
+    let mut signature = module.make_signature();
+    for param in params {
+        let ty = match param {
+            PType::Ptr => pointer,
+            PType::I32 => types::I32,
+            PType::F64 => types::F64,
+        };
+        signature.params.push(AbiParam::new(ty));
+    }
+    if let Some(ret) = ret {
+        let ty = match ret {
+            PType::Ptr => pointer,
+            PType::I32 => types::I32,
+            PType::F64 => types::F64,
+        };
+        signature.returns.push(AbiParam::new(ty));
+    }
+    signature
+}
+
+/// Imported helper `FuncRef`s for one compiled function, keyed by table name.
+struct HelperRefs {
+    map: HashMap<&'static str, FuncRef>,
+}
+
+impl HelperRefs {
+    fn get(&self, name: &'static str) -> FuncRef {
+        *self
+            .map
+            .get(name)
+            .expect("helper table and helper refs are built from the same table")
+    }
+}
+
+/// Tier-1 baseline JIT compiler: owns the Cranelift `JITModule` (one per VM,
+/// behind `JitRuntime`) and the registry of compiled chunks.
 pub struct JitCompiler {
     module: JITModule,
-    ctx: Context,
+    context: Context,
     func_ctx: FunctionBuilderContext,
-    check_entry: FuncId,
-    check_entry_params: FuncId,
-    param_number: FuncId,
-    box_number: FuncId,
-    box_boolean: FuncId,
-    box_null: FuncId,
-    box_undefined: FuncId,
-    to_int32: FuncId,
-    rem: FuncId,
-    pow: FuncId,
-    bit_and: FuncId,
-    bit_or: FuncId,
-    bit_xor: FuncId,
-    shl: FuncId,
-    shr: FuncId,
-    ushr: FuncId,
-    set_register: FuncId,
-    deopt: FuncId,
+    ids: HashMap<&'static str, FuncId>,
     next_chunk_id: u32,
     compiled: HashMap<u32, JitCode>,
 }
 
 impl JitCompiler {
-    /// Create a compiler for the host ISA. Fails loudly when the host is
-    /// unsupported (no silent interpreter fallback pretending to be a JIT).
+    /// Constructs the compiler with the host ISA and registers every runtime
+    /// helper symbol. Fails loudly on an unsupported host (no silent
+    /// interpreter fallback pretending to be a JIT).
     pub fn new() -> Result<Self, JitCompileError> {
         let mut flag_builder = settings::builder();
-        // JIT requires non-PIC code and long-range libcalls
-        // (`JITModule::new` asserts `is_pic == false`).
         flag_builder
             .set("use_colocated_libcalls", "false")
             .map_err(|error| JitCompileError::Cranelift(error.to_string()))?;
         flag_builder
             .set("is_pic", "false")
             .map_err(|error| JitCompileError::Cranelift(error.to_string()))?;
+        flag_builder
+            .set("opt_level", "speed")
+            .map_err(|error| JitCompileError::Cranelift(error.to_string()))?;
         let isa_builder = cranelift_native::builder()
-            .map_err(|message| JitCompileError::UnsupportedHost(message.to_owned()))?;
+            .map_err(|error| JitCompileError::UnsupportedHost(error.to_string()))?;
         let isa: OwnedTargetIsa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|error| JitCompileError::Cranelift(error.to_string()))?;
-
-        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-        builder.symbol(
-            symbols::CHECK_ENTRY,
-            helper_fns::jit_helper_check_entry as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::CHECK_ENTRY_PARAMS,
-            helper_fns::jit_helper_check_entry_params as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::PARAM_NUMBER,
-            helper_fns::jit_helper_param_number as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::BOX_NUMBER,
-            helper_fns::jit_helper_box_number as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::BOX_BOOLEAN,
-            helper_fns::jit_helper_box_boolean as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::BOX_NULL,
-            helper_fns::jit_helper_box_null as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::BOX_UNDEFINED,
-            helper_fns::jit_helper_box_undefined as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::TO_INT32,
-            helper_fns::jit_helper_to_int32 as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::REM,
-            helper_fns::jit_helper_rem as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::POW,
-            helper_fns::jit_helper_pow as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::BIT_AND,
-            helper_fns::jit_helper_bit_and as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::BIT_OR,
-            helper_fns::jit_helper_bit_or as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::BIT_XOR,
-            helper_fns::jit_helper_bit_xor as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::SHL,
-            helper_fns::jit_helper_shl as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::SHR,
-            helper_fns::jit_helper_shr as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::USHR,
-            helper_fns::jit_helper_ushr as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::SET_REGISTER,
-            helper_fns::jit_helper_set_register as *const () as *const u8,
-        );
-        builder.symbol(
-            symbols::DEOPT,
-            crate::jit::deopt::jit_deopt as *const () as *const u8,
-        );
-        let mut module = JITModule::new(builder);
-
-        // Helper imports share the module-wide declaration table.
-        let pointer = module.target_config().pointer_type();
-
-        let mut check_entry_sig = module.make_signature();
-        check_entry_sig.params.push(AbiParam::new(pointer));
-        check_entry_sig.params.push(AbiParam::new(pointer));
-        check_entry_sig.returns.push(AbiParam::new(types::I32));
-        let check_entry = module
-            .declare_function(symbols::CHECK_ENTRY, Linkage::Import, &check_entry_sig)
-            .map_err(|error| JitCompileError::Module(error.to_string()))?;
-
-        let mut check_params_sig = module.make_signature();
-        check_params_sig.params.push(AbiParam::new(pointer));
-        check_params_sig.params.push(AbiParam::new(pointer));
-        check_params_sig.params.push(AbiParam::new(pointer));
-        check_params_sig.returns.push(AbiParam::new(types::I32));
-        let check_entry_params = module
-            .declare_function(
-                symbols::CHECK_ENTRY_PARAMS,
-                Linkage::Import,
-                &check_params_sig,
-            )
-            .map_err(|error| JitCompileError::Module(error.to_string()))?;
-
-        let mut param_number_sig = module.make_signature();
-        param_number_sig.params.push(AbiParam::new(pointer));
-        param_number_sig.params.push(AbiParam::new(pointer));
-        param_number_sig.returns.push(AbiParam::new(types::F64));
-        let param_number = module
-            .declare_function(symbols::PARAM_NUMBER, Linkage::Import, &param_number_sig)
-            .map_err(|error| JitCompileError::Module(error.to_string()))?;
-
-        let mut box_number_sig = module.make_signature();
-        box_number_sig.params.push(AbiParam::new(pointer));
-        box_number_sig.params.push(AbiParam::new(types::F64));
-        let box_number = module
-            .declare_function(symbols::BOX_NUMBER, Linkage::Import, &box_number_sig)
-            .map_err(|error| JitCompileError::Module(error.to_string()))?;
-
-        let mut box_boolean_sig = module.make_signature();
-        box_boolean_sig.params.push(AbiParam::new(pointer));
-        box_boolean_sig.params.push(AbiParam::new(types::I32));
-        let box_boolean = module
-            .declare_function(symbols::BOX_BOOLEAN, Linkage::Import, &box_boolean_sig)
-            .map_err(|error| JitCompileError::Module(error.to_string()))?;
-
-        let mut box_value_sig = module.make_signature();
-        box_value_sig.params.push(AbiParam::new(pointer));
-        let box_null = module
-            .declare_function(symbols::BOX_NULL, Linkage::Import, &box_value_sig)
-            .map_err(|error| JitCompileError::Module(error.to_string()))?;
-        let box_undefined = module
-            .declare_function(symbols::BOX_UNDEFINED, Linkage::Import, &box_value_sig)
-            .map_err(|error| JitCompileError::Module(error.to_string()))?;
-
-        let mut to_int32_sig = module.make_signature();
-        to_int32_sig.params.push(AbiParam::new(types::F64));
-        to_int32_sig.returns.push(AbiParam::new(types::I32));
-        let to_int32 = module
-            .declare_function(symbols::TO_INT32, Linkage::Import, &to_int32_sig)
-            .map_err(|error| JitCompileError::Module(error.to_string()))?;
-
-        let mut binary_helper_sig = module.make_signature();
-        binary_helper_sig.params.push(AbiParam::new(types::F64));
-        binary_helper_sig.params.push(AbiParam::new(types::F64));
-        binary_helper_sig.returns.push(AbiParam::new(types::F64));
-        let rem = declare_binary_helper(&mut module, symbols::REM, &binary_helper_sig)?;
-        let pow = declare_binary_helper(&mut module, symbols::POW, &binary_helper_sig)?;
-        let bit_and = declare_binary_helper(&mut module, symbols::BIT_AND, &binary_helper_sig)?;
-        let bit_or = declare_binary_helper(&mut module, symbols::BIT_OR, &binary_helper_sig)?;
-        let bit_xor = declare_binary_helper(&mut module, symbols::BIT_XOR, &binary_helper_sig)?;
-        let shl = declare_binary_helper(&mut module, symbols::SHL, &binary_helper_sig)?;
-        let shr = declare_binary_helper(&mut module, symbols::SHR, &binary_helper_sig)?;
-        let ushr = declare_binary_helper(&mut module, symbols::USHR, &binary_helper_sig)?;
-
-        let mut set_register_sig = module.make_signature();
-        set_register_sig.params.push(AbiParam::new(pointer));
-        set_register_sig.params.push(AbiParam::new(pointer));
-        set_register_sig.params.push(AbiParam::new(types::F64));
-        set_register_sig.params.push(AbiParam::new(types::I32));
-        let set_register = module
-            .declare_function(symbols::SET_REGISTER, Linkage::Import, &set_register_sig)
-            .map_err(|error| JitCompileError::Module(error.to_string()))?;
-
-        let mut deopt_sig = module.make_signature();
-        deopt_sig.params.push(AbiParam::new(types::I32));
-        deopt_sig.params.push(AbiParam::new(types::I32));
-        deopt_sig.returns.push(AbiParam::new(types::I32));
-        let deopt = module
-            .declare_function(symbols::DEOPT, Linkage::Import, &deopt_sig)
-            .map_err(|error| JitCompileError::Module(error.to_string()))?;
-
+        let mut jit_builder = JITBuilder::with_isa(isa, default_libcall_names());
+        for (name, _, _) in HELPERS {
+            jit_builder.symbol(&helper_symbol(name), helper_address(name));
+        }
+        let mut module = JITModule::new(jit_builder);
+        let mut ids = HashMap::new();
+        for (name, params, ret) in HELPERS {
+            let signature = helper_signature(&module, params, *ret);
+            let id = module
+                .declare_function(&helper_symbol(name), Linkage::Import, &signature)
+                .map_err(|error| JitCompileError::Module(error.to_string()))?;
+            ids.insert(*name, id);
+        }
         Ok(Self {
             module,
-            ctx: Context::new(),
+            context: Context::new(),
             func_ctx: FunctionBuilderContext::new(),
-            check_entry,
-            check_entry_params,
-            param_number,
-            box_number,
-            box_boolean,
-            box_null,
-            box_undefined,
-            to_int32,
-            rem,
-            pow,
-            bit_and,
-            bit_or,
-            bit_xor,
-            shl,
-            shr,
-            ushr,
-            set_register,
-            deopt,
+            ids,
             next_chunk_id: 0,
             compiled: HashMap::new(),
         })
     }
 
-    /// Compile `chunk` (which must satisfy [`chunk_shape_supported`]) into
-    /// native code and return its handle. The entry pointer stays valid until
-    /// the compiler is dropped.
+    /// Compiles `chunk` into native code. The chunk is rejected with
+    /// [`JitCompileError::UnsupportedChunkShape`] when it is outside the
+    /// Tier-1 v3 shape (structural gate or dataflow analysis failure).
     pub fn compile_chunk(&mut self, chunk: &Chunk) -> Result<JitCode, JitCompileError> {
         cfg::structural_ok(chunk).map_err(JitCompileError::UnsupportedChunkShape)?;
-        let analysis = cfg::analyze(chunk).map_err(JitCompileError::UnsupportedChunkShape)?;
-        let register_count = usize::try_from(chunk.registers)
-            .map_err(|_| JitCompileError::UnsupportedChunkShape("register count overflow"))?;
-        let chunk_id = self.next_chunk_id;
-        self.next_chunk_id = self
-            .next_chunk_id
-            .checked_add(1)
-            .ok_or(JitCompileError::UnsupportedChunkShape("chunk id overflow"))?;
-
-        let result = self.compile_chunk_inner(chunk, &analysis, register_count, chunk_id);
-        if result.is_err() {
-            // Reset the Cranelift scratch state so a failed compilation cannot
-            // leak partial IR into the next one.
-            self.ctx.clear();
-            self.func_ctx = FunctionBuilderContext::new();
-        }
-        let code = result?;
-        self.compiled.insert(chunk_id, code);
-        Ok(code)
+        let analysis =
+            cfg::analyze(chunk).map_err(|reason| JitCompileError::UnsupportedChunkShape(reason))?;
+        let constants: Rc<[crate::value::Value]> = chunk
+            .constants
+            .iter()
+            .map(|constant| match constant {
+                Constant::Number(value) => crate::value::Value::Number(*value),
+                Constant::String(units) => crate::value::Value::String(JsString::from_utf16(units)),
+                Constant::Boolean(value) => crate::value::Value::Boolean(*value),
+                Constant::Null => crate::value::Value::Null,
+                Constant::Undefined => crate::value::Value::Undefined,
+                Constant::BigInt(limbs) => crate::value::Value::BigInt(
+                    crate::value::Value::big_int(BigInt::from_slice(Sign::Plus, limbs)),
+                ),
+            })
+            .collect();
+        let compiled = self.compile_inner(chunk, &analysis, &constants);
+        self.context.clear();
+        compiled
     }
 
-    fn compile_chunk_inner(
+    fn compile_inner(
         &mut self,
         chunk: &Chunk,
         analysis: &Analysis,
-        register_count: usize,
-        chunk_id: u32,
+        constants: &Rc<[crate::value::Value]>,
     ) -> Result<JitCode, JitCompileError> {
-        // Signature: extern "C" fn(*const Value, usize, *mut Value) -> i32.
+        let chunk_id = self.next_chunk_id;
+        self.next_chunk_id = self.next_chunk_id.wrapping_add(1).max(1);
         let pointer_type = self.module.target_config().pointer_type();
         let mut signature = self.module.make_signature();
-        signature.params.push(AbiParam::new(pointer_type));
-        signature.params.push(AbiParam::new(pointer_type));
-        signature.params.push(AbiParam::new(pointer_type));
+        for _ in 0..10 {
+            signature.params.push(AbiParam::new(pointer_type));
+        }
         signature.returns.push(AbiParam::new(types::I32));
-
-        let name = format!("baojs_chunk_{chunk_id}");
-        let func_id: FuncId = self
+        let func_id = self
             .module
-            .declare_function(&name, Linkage::Local, &signature)
+            .declare_function(
+                &format!("baojs_tier1_chunk_{chunk_id}"),
+                Linkage::Local,
+                &signature,
+            )
             .map_err(|error| JitCompileError::Module(error.to_string()))?;
-
-        self.ctx.func.signature = signature;
-        self.ctx.func.name = UserFuncName::user(0, func_id.as_u32());
-
-        // Helper references are declared against `self.ctx.func` before the
-        // `FunctionBuilder` takes the borrow, so no later code needs a second
-        // borrow of the module.
-        let refs = HelperRefs {
-            check_entry: self.declare_helper_ref(self.check_entry),
-            check_entry_params: self.declare_helper_ref(self.check_entry_params),
-            param_number: self.declare_helper_ref(self.param_number),
-            box_number: self.declare_helper_ref(self.box_number),
-            box_boolean: self.declare_helper_ref(self.box_boolean),
-            box_null: self.declare_helper_ref(self.box_null),
-            box_undefined: self.declare_helper_ref(self.box_undefined),
-            to_int32: self.declare_helper_ref(self.to_int32),
-            rem: self.declare_helper_ref(self.rem),
-            pow: self.declare_helper_ref(self.pow),
-            bit_and: self.declare_helper_ref(self.bit_and),
-            bit_or: self.declare_helper_ref(self.bit_or),
-            bit_xor: self.declare_helper_ref(self.bit_xor),
-            shl: self.declare_helper_ref(self.shl),
-            shr: self.declare_helper_ref(self.shr),
-            ushr: self.declare_helper_ref(self.ushr),
-            set_register: self.declare_helper_ref(self.set_register),
-            deopt: self.declare_helper_ref(self.deopt),
-        };
-        let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.func_ctx);
-        build_function(
-            &mut builder,
-            chunk,
-            analysis,
-            &refs,
-            pointer_type,
-            register_count,
-        )?;
-        builder.seal_all_blocks();
-        builder.finalize();
-
-        // Compile and install through the stack-map-capable path: compile with
-        // the module's target ISA (disjoint-field borrows: `&mut self.ctx`,
-        // `&self.module`), read the emitted bytes and machine relocs, turn the
-        // relocs into module relocs, then `define_function_bytes`. The owned
-        // `bytes`/`relocs` end the `Context` borrow before the module call.
+        let mut refs_map = HashMap::new();
+        for (name, _, _) in HELPERS {
+            let id = self.ids[name];
+            let func_ref = self.module.declare_func_in_func(id, &mut self.context.func);
+            refs_map.insert(*name, func_ref);
+        }
+        let refs = HelperRefs { map: refs_map };
+        // Note: `declare_func_in_func` mutates `self.context.func` (imports),
+        // so the signature/name must be set AFTER it but BEFORE `new`.
+        self.context.func.signature = signature.clone();
+        self.context.func.name = UserFuncName::user(0, func_id.as_u32());
+        let mut builder = FunctionBuilder::new(&mut self.context.func, &mut self.func_ctx);
+        let register_count = chunk.registers as usize;
+        {
+            // Build first: an `Err` (unsupported shape / branch target outside
+            // the analyzed blocks) must propagate BEFORE `finalize`, which
+            // panics on the half-built function's unfilled blocks.
+            let build_result = build_function(
+                &mut builder,
+                chunk,
+                analysis,
+                &refs,
+                pointer_type,
+                register_count,
+            );
+            if let Err(error) = build_result {
+                // Abandon the half-built function and reset the builder
+                // context so the *next* compile starts from a clean slate —
+                // the frontend's debug asserts reject a dirty context.
+                drop(builder);
+                self.context.func.clear();
+                self.func_ctx = FunctionBuilderContext::new();
+                return Err(error);
+            }
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
         let mut control_plane = ControlPlane::default();
-        self.ctx
+        self.context
             .compile(self.module.isa(), &mut control_plane)
             .map_err(|error| JitCompileError::Cranelift(error.inner.to_string()))?;
         let (bytes, alignment, relocs) = {
             let compiled = self
-                .ctx
+                .context
                 .compiled_code()
                 .ok_or_else(|| JitCompileError::Cranelift("compile produced no code".to_owned()))?;
             let bytes = compiled.code_buffer().to_vec();
@@ -570,7 +561,7 @@ impl JitCompiler {
                 .buffer
                 .relocs()
                 .iter()
-                .map(|reloc| ModuleReloc::from_mach_reloc(reloc, &self.ctx.func, func_id))
+                .map(|reloc| ModuleReloc::from_mach_reloc(reloc, &self.context.func, func_id))
                 .collect();
             (bytes, alignment, relocs)
         };
@@ -581,60 +572,27 @@ impl JitCompiler {
             .finalize_definitions()
             .map_err(|error| JitCompileError::Module(error.to_string()))?;
         let entry = self.module.get_finalized_function(func_id) as usize;
-        self.module.clear_context(&mut self.ctx);
-
-        Ok(JitCode {
+        self.module.clear_context(&mut self.context);
+        let code = JitCode {
             entry,
             register_count,
             chunk_id,
-        })
-    }
-
-    fn declare_helper_ref(&mut self, helper: FuncId) -> FuncRef {
-        self.module.declare_func_in_func(helper, &mut self.ctx.func)
-    }
-
-    /// Number of chunks compiled so far.
-    pub fn compiled_chunks(&self) -> usize {
-        self.compiled.len()
+            constants: Rc::clone(constants),
+        };
+        self.compiled.insert(chunk_id, code.clone());
+        Ok(code)
     }
 }
 
-fn declare_binary_helper(
-    module: &mut JITModule,
-    name: &str,
-    signature: &cranelift_codegen::ir::Signature,
-) -> Result<FuncId, JitCompileError> {
-    module
-        .declare_function(name, Linkage::Import, signature)
-        .map_err(|error| JitCompileError::Module(error.to_string()))
-}
-
-/// In-function references to every imported helper, resolved once per
-/// compiled function before the [`FunctionBuilder`] takes its borrow.
-struct HelperRefs {
-    check_entry: FuncRef,
-    check_entry_params: FuncRef,
-    param_number: FuncRef,
-    box_number: FuncRef,
-    box_boolean: FuncRef,
-    box_null: FuncRef,
-    box_undefined: FuncRef,
-    to_int32: FuncRef,
-    rem: FuncRef,
-    pow: FuncRef,
-    bit_and: FuncRef,
-    bit_or: FuncRef,
-    bit_xor: FuncRef,
-    shl: FuncRef,
-    shr: FuncRef,
-    ushr: FuncRef,
-    set_register: FuncRef,
-    deopt: FuncRef,
-}
-
-/// Lowers the whole chunk body: entry parameter loads + guard, one CLIF block
-/// per reachable bytecode block, deopt flushes, and the fall-through deopt.
+/// Lowers the whole chunk body (stage-B v3): entry parameter loads + guard,
+/// one CLIF block per reachable bytecode block, per-instruction lowering with
+/// slot-resident materialisation (rule M) and slot-shadow writes (rule W),
+/// deferred deopt/throw slow paths, and the fall-through deopt.
+///
+/// Borrow discipline (stage-A): every value passed into a `builder.ins()`
+/// call is computed into a local first — no `builder`-using expression may
+/// appear inside another `builder` method's argument list, and no closure
+/// captures `builder`.
 fn build_function(
     builder: &mut FunctionBuilder<'_>,
     chunk: &Chunk,
@@ -643,51 +601,81 @@ fn build_function(
     pointer_type: types::Type,
     register_count: usize,
 ) -> Result<(), JitCompileError> {
-    let n = chunk.instructions.len();
     let entry_block = builder.create_block();
     builder.switch_to_block(entry_block);
     builder.append_block_params_for_function_params(entry_block);
-    let registers_param = builder.block_params(entry_block)[0];
-    let count_param = builder.block_params(entry_block)[1];
-    let out_param = builder.block_params(entry_block)[2];
-
-    // One CLIF variable per bytecode register; the fresh-frame placeholder
-    // (`undefined` → NaN) is defined in the entry block, which dominates every
-    // reachable block.
-    let undefined_placeholder = builder.ins().f64const(RegKind::Undefined.placeholder());
-    let mut vars: Vec<Variable> = Vec::with_capacity(register_count);
-    for _ in 0..register_count {
-        let var = builder.declare_var(types::F64);
-        builder.def_var(var, undefined_placeholder);
-        vars.push(var);
-    }
+    let block_params = builder.block_params(entry_block).to_vec();
+    let registers_param = block_params[0];
+    let count_param = block_params[1];
+    let out_param = block_params[2];
+    let vm_param = block_params[3];
+    let constants_param = block_params[4];
+    let cells_param = block_params[6];
+    let cell_count_param = block_params[7];
+    let upvalues_param = block_params[8];
+    let upvalue_count_param = block_params[9];
+    let _ = block_params[5]; // constant_count: unused by the generated code
 
     if analysis.blocks.is_empty() {
         // An empty instruction stream: the interpreter reports an out-of-range
-        // pc; the deopt with resume pc 0 reproduces that error path.
-        let empty_deopt = builder.create_block();
-        builder.ins().jump(empty_deopt, &[]);
-        builder.switch_to_block(empty_deopt);
-        emit_deopt_return(builder, refs.deopt, DeoptReason::UnsupportedInstruction, 0);
+        // pc; the deopt with resume pc 0 reproduces that error path. The
+        // register array already holds the true entry values, so no flush.
+        let deopt_block = builder.create_block();
+        builder.ins().jump(deopt_block, &[]);
+        builder.switch_to_block(deopt_block);
+        emit_deopt_return(builder, refs, DeoptReason::UnsupportedInstruction, 0);
         return Ok(());
     }
 
+    // One SSA variable per bytecode register; the fresh-frame placeholder
+    // (`undefined` → NaN) is defined in the entry block, which dominates every
+    // reachable block. Every write of an SSA-typed value keeps the var in
+    // sync (rule W for slot-resident destinations), so the var is readable
+    // whenever the static kind is SSA.
+    let mut vars: Vec<Variable> = Vec::with_capacity(register_count);
+    for _ in 0..register_count {
+        let var = builder.declare_var(types::F64);
+        let placeholder = undefined_placeholder(builder);
+        builder.def_var(var, placeholder);
+        vars.push(var);
+    }
     // Parameter registers: read the Number values the entry guard certifies.
     for index in 0..chunk.parameters as usize {
-        let slot = builder.ins().iconst(pointer_type, index as i64);
+        let slot = slot_i(builder, pointer_type, index);
         let call = builder
             .ins()
-            .call(refs.param_number, &[registers_param, slot]);
+            .call(refs.get("param_number"), &[registers_param, slot]);
         let value = builder.inst_results(call)[0];
         builder.def_var(vars[index], value);
     }
 
-    let mut clif_blocks: Vec<Block> = Vec::with_capacity(analysis.blocks.len());
-    for _ in 0..analysis.blocks.len() {
-        clif_blocks.push(builder.create_block());
-    }
+    let ctx = Ctx {
+        chunk,
+        analysis,
+        refs,
+        registers_param,
+        out_param,
+        vm_param,
+        constants_param,
+        cells_param,
+        cell_count_param,
+        upvalues_param,
+        upvalue_count_param,
+        pointer_type,
+        vars: &vars,
+        status_var: builder.declare_var(types::I32),
+        slow_paths: std::cell::RefCell::new(Vec::new()),
+        throw_block: builder.create_block(),
+    };
+    let zero_status = iconst_i32(builder, 0);
+    builder.def_var(ctx.status_var, zero_status);
+
     let entry_deopt_block = builder.create_block();
     let fallthrough_deopt_block = builder.create_block();
+    let clif_blocks: Vec<Block> = (0..analysis.blocks.len())
+        .map(|_| builder.create_block())
+        .collect();
+    let first_block = clif_blocks[0];
 
     // Entry invariant guard: parameters are Numbers and every other register
     // is Undefined (fresh frame). A failed guard deopts with resume pc 0 —
@@ -696,90 +684,61 @@ fn build_function(
     let guard_status = if chunk.parameters == 0 {
         let call = builder
             .ins()
-            .call(refs.check_entry, &[registers_param, count_param]);
+            .call(refs.get("check_entry"), &[registers_param, count_param]);
         builder.inst_results(call)[0]
     } else {
-        let params = builder
-            .ins()
-            .iconst(pointer_type, i64::from(chunk.parameters));
+        let params = slot_i(builder, pointer_type, chunk.parameters as usize);
         let call = builder.ins().call(
-            refs.check_entry_params,
+            refs.get("check_entry_params"),
             &[registers_param, count_param, params],
         );
         builder.inst_results(call)[0]
     };
-    let zero_i32 = builder.ins().iconst(types::I32, 0);
-    let guard_ok = builder.ins().icmp(IntCC::Equal, guard_status, zero_i32);
-    let first_block = clif_blocks[0];
+    let zero = iconst_i32(builder, 0);
+    let guard_ok = builder.ins().icmp(IntCC::Equal, guard_status, zero);
     builder
         .ins()
         .brif(guard_ok, first_block, &[], entry_deopt_block, &[]);
 
     builder.switch_to_block(entry_deopt_block);
-    emit_deopt_return(builder, refs.deopt, DeoptReason::EntryInvariant, 0);
+    emit_deopt_return(builder, refs, DeoptReason::EntryInvariant, 0);
 
+    let n = chunk.instructions.len();
     for (block_index, block) in analysis.blocks.iter().enumerate() {
         builder.switch_to_block(clif_blocks[block_index]);
         let mut terminated = false;
         for pc in block.start..block.end {
-            let instruction = &chunk.instructions[pc];
             if analysis.action[pc] == StepAction::Deopt {
-                emit_flush(
-                    builder,
-                    analysis,
-                    pc,
-                    refs,
-                    registers_param,
-                    pointer_type,
-                    &vars,
-                );
+                emit_flush(builder, &ctx, pc);
                 emit_deopt_return(
                     builder,
-                    refs.deopt,
+                    refs,
                     DeoptReason::UnsupportedInstruction,
                     i32::try_from(pc).unwrap_or(i32::MAX),
                 );
                 terminated = true;
                 break;
             }
-            lower_native(
-                builder,
-                chunk,
-                analysis,
-                pc,
-                instruction,
-                refs,
-                out_param,
-                &vars,
-                &clif_blocks,
-                fallthrough_deopt_block,
-            )?;
-            if matches!(
-                instruction,
-                Instruction::Jump { .. }
-                    | Instruction::JumpIfFalse { .. }
-                    | Instruction::JumpIfTrue { .. }
-                    | Instruction::Return { .. }
-                    | Instruction::ReturnUndefined
-            ) {
+            if lower_native(builder, &ctx, pc, &clif_blocks, fallthrough_deopt_block)? {
                 terminated = true;
                 break;
             }
         }
-        if !terminated {
-            if block.end < n {
-                let next_index = analysis.block_of[block.end];
-                if next_index == usize::MAX {
-                    return Err(JitCompileError::UnsupportedChunkShape(
-                        "fall-through leads to an unanalyzed block",
-                    ));
-                }
-                builder.ins().jump(clif_blocks[next_index], &[]);
-            } else {
-                // Falling out of the instruction stream: the interpreter
-                // reports an out-of-range pc; resume exactly there.
-                builder.ins().jump(fallthrough_deopt_block, &[]);
+        if terminated {
+            continue;
+        }
+        // Fall through to the next bytecode block, or off the end of the
+        // instruction stream (the interpreter reports an out-of-range pc).
+        if block.end < n {
+            let next_index = analysis.block_of[block.end];
+            if next_index == usize::MAX {
+                return Err(JitCompileError::UnsupportedChunkShape(
+                    "fall-through leads to an unanalyzed block",
+                ));
             }
+            builder.ins().jump(clif_blocks[next_index], &[]);
+        } else {
+            builder.ins().jump(fallthrough_deopt_block, &[]);
         }
     }
 
@@ -787,171 +746,831 @@ fn build_function(
     let resume_pc = i32::try_from(n).unwrap_or(i32::MAX);
     emit_deopt_return(
         builder,
-        refs.deopt,
+        refs,
         DeoptReason::UnsupportedInstruction,
         resume_pc,
     );
+
+    fill_slow_paths(builder, &ctx, refs);
     Ok(())
 }
 
-/// Static strict-equality class of a flushable kind. `Null` and `Undefined`
-/// are distinct classes: their placeholders (`0.0` vs `NaN`) must never be
-/// compared through `fcmp` against a different class (e.g. `null === 0` is
-/// false even though both placeholders read `0.0`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StrictClass {
-    Number,
-    Boolean,
-    Null,
-    Undefined,
+/// The per-function lowering context shared by every instruction arm.
+struct Ctx<'a> {
+    chunk: &'a Chunk,
+    analysis: &'a Analysis,
+    refs: &'a HelperRefs,
+    registers_param: Value,
+    out_param: Value,
+    vm_param: Value,
+    constants_param: Value,
+    cells_param: Value,
+    cell_count_param: Value,
+    upvalues_param: Value,
+    upvalue_count_param: Value,
+    pointer_type: types::Type,
+    vars: &'a [Variable],
+    /// Status of the last fallible helper call (`0` ok, `-1` deopt, `-2`
+    /// throw); read by the deferred slow-path blocks.
+    status_var: Variable,
+    /// `(pc, slow_check_block, deopt_block)` triples deferred from every
+    /// fallible helper call site.
+    slow_paths: std::cell::RefCell<Vec<(usize, Block, Block)>>,
+    /// Shared `return -2` block for pending JS exceptions.
+    throw_block: Block,
 }
 
-fn strict_class(kind: RegKind) -> StrictClass {
-    match kind {
-        RegKind::Number => StrictClass::Number,
-        RegKind::Boolean => StrictClass::Boolean,
-        RegKind::Null => StrictClass::Null,
-        RegKind::Undefined => StrictClass::Undefined,
-        // cfg classifies any non-numeric-like strict-equality operand as a
-        // deopt point, so `strict_class` is never queried for those kinds.
-        RegKind::Unknown | RegKind::TypeOfTag(_) | RegKind::StringConst(_) => {
-            unreachable!("strict_class is only queried for numeric-like kinds")
+impl Ctx<'_> {
+    /// A register index as a pointer-width CLIF value.
+    fn slot(&self, builder: &mut FunctionBuilder<'_>, register: u32) -> Value {
+        slot_i(builder, self.pointer_type, register as usize)
+    }
+}
+
+/// Zero placeholder of an SSA register: `Undefined` (ToNumber = NaN).
+fn undefined_placeholder(builder: &mut FunctionBuilder<'_>) -> Value {
+    builder.ins().f64const(RegKind::Undefined.placeholder())
+}
+
+/// `iconst(pointer_type, slot)`: a register index as a pointer-width value.
+fn slot_i(builder: &mut FunctionBuilder<'_>, pointer_type: types::Type, slot: usize) -> Value {
+    builder.ins().iconst(pointer_type, slot as i64)
+}
+
+/// `iconst(types::I32, value)`.
+fn iconst_i32(builder: &mut FunctionBuilder<'_>, value: i32) -> Value {
+    builder.ins().iconst(types::I32, i64::from(value))
+}
+
+/// Whether `slot` is a declared cell local of `chunk`.
+fn is_cell_local(chunk: &Chunk, slot: u32) -> bool {
+    chunk
+        .locals
+        .iter()
+        .any(|local| local.slot == slot && local.cell)
+}
+
+/// The kind a register holds after the instruction at `pc` executes: the
+/// post-step environment the lowering uses to classify results and writes.
+fn env_after_step(chunk: &Chunk, analysis: &Analysis, pc: usize) -> Vec<RegKind> {
+    let mut after = analysis.env_at[pc].clone();
+    cfg::step(chunk, &chunk.instructions[pc], &mut after);
+    after
+}
+
+/// Emits every deferred slow path: the shared `return -2` throw block and one
+/// `status == -1 → flush + jit_deopt(pc) → return -1` block per call site.
+fn fill_slow_paths(builder: &mut FunctionBuilder<'_>, ctx: &Ctx<'_>, refs: &HelperRefs) {
+    builder.switch_to_block(ctx.throw_block);
+    let threw = iconst_i32(builder, -2);
+    builder.ins().return_(&[threw]);
+    for (pc, slow_check, deopt_block) in ctx.slow_paths.borrow().iter() {
+        builder.switch_to_block(*slow_check);
+        let status = builder.use_var(ctx.status_var);
+        let minus_one = iconst_i32(builder, -1);
+        let is_deopt = builder.ins().icmp(IntCC::Equal, status, minus_one);
+        builder
+            .ins()
+            .brif(is_deopt, *deopt_block, &[], ctx.throw_block, &[]);
+        builder.switch_to_block(*deopt_block);
+        emit_flush(builder, ctx, *pc);
+        emit_deopt_return(
+            builder,
+            refs,
+            DeoptReason::UnsupportedInstruction,
+            i32::try_from(*pc).unwrap_or(i32::MAX),
+        );
+    }
+}
+
+/// Flushes every non-slot-resident register from its CLIF variable into the
+/// frame register array before a deopt: SSA numeric-like kinds write their
+/// exact placeholder through `set_register`, `TypeOfTag` writes the interned
+/// typeof token through `set_register_typeof`. Slot-resident registers need
+/// no flush — the frame slot is authoritative (rule W keeps it current).
+fn emit_flush(builder: &mut FunctionBuilder<'_>, ctx: &Ctx<'_>, pc: usize) {
+    for (register, kind) in ctx.analysis.env_at[pc].iter().enumerate() {
+        if ctx.analysis.slot_resident[register] {
+            continue;
+        }
+        match *kind {
+            RegKind::Undefined | RegKind::Null | RegKind::Number | RegKind::Boolean => {
+                let tag = kind.tag_code().expect("numeric kinds carry a tag");
+                let value = builder.use_var(ctx.vars[register]);
+                let slot = ctx.slot(builder, register as u32);
+                let tag_value = iconst_i32(builder, tag);
+                builder.ins().call(
+                    ctx.refs.get("set_register"),
+                    &[ctx.registers_param, slot, value, tag_value],
+                );
+            }
+            RegKind::TypeOfTag(tag) => {
+                let slot = ctx.slot(builder, register as u32);
+                let tag_value = iconst_i32(builder, i32::from(tag));
+                builder.ins().call(
+                    ctx.refs.get("set_register_typeof"),
+                    &[ctx.registers_param, slot, tag_value],
+                );
+            }
+            // StringConst/Heap/Unknown imply slot-resident (is_slot), so a
+            // non-resident register never holds them.
+            RegKind::StringConst(_) | RegKind::Heap | RegKind::Unknown => {
+                unreachable!("slot-resident kind on a non-resident register at pc {pc}")
+            }
         }
     }
 }
 
-fn bool_placeholder(builder: &mut FunctionBuilder<'_>, flag: bool) -> Value {
-    builder.ins().f64const(if flag { 1.0 } else { 0.0 })
+/// Emit the helper-call deopt sequence: `jit_deopt(status, resume_pc)` records
+/// the pending deopt in a thread-local and returns `-1`, which is forwarded as
+/// the native function's return value.
+fn emit_deopt_return(
+    builder: &mut FunctionBuilder<'_>,
+    refs: &HelperRefs,
+    reason: DeoptReason,
+    resume_pc: i32,
+) {
+    let status = iconst_i32(builder, reason.status_code());
+    let resume = iconst_i32(builder, resume_pc);
+    let call = builder.ins().call(refs.get("deopt"), &[status, resume]);
+    let result = builder.inst_results(call)[0];
+    builder.ins().return_(&[result]);
 }
 
-/// Lowers one `Native`-classified instruction at `pc`.
-#[allow(clippy::too_many_arguments)]
+/// Shared tail of a fallible helper call: record the status, branch
+/// `status == 0 → continue`, otherwise to the per-pc slow path (`-1` deopts
+/// the frame, `-2` returns the pending JS exception).
+fn finish_fallible(
+    builder: &mut FunctionBuilder<'_>,
+    ctx: &Ctx<'_>,
+    pc: usize,
+    call: cranelift_codegen::ir::Inst,
+) {
+    let status = builder.inst_results(call)[0];
+    builder.def_var(ctx.status_var, status);
+    let zero = iconst_i32(builder, 0);
+    let ok = builder.ins().icmp(IntCC::Equal, status, zero);
+    let ok_block = builder.create_block();
+    let slow_check = builder.create_block();
+    builder.ins().brif(ok, ok_block, &[], slow_check, &[]);
+    ctx.slow_paths
+        .borrow_mut()
+        .push((pc, slow_check, builder.create_block()));
+    builder.switch_to_block(ok_block);
+}
+
+/// Lowers one `Native`-classified instruction at `pc`; returns `true` when the
+/// CLIF block is terminated (jump/branch/return).
 fn lower_native(
     builder: &mut FunctionBuilder<'_>,
-    chunk: &Chunk,
-    analysis: &Analysis,
+    ctx: &Ctx<'_>,
     pc: usize,
-    instruction: &Instruction,
-    refs: &HelperRefs,
-    out_param: Value,
-    vars: &[Variable],
     clif_blocks: &[Block],
     fallthrough_deopt_block: Block,
-) -> Result<(), JitCompileError> {
+) -> Result<bool, JitCompileError> {
+    let chunk = ctx.chunk;
+    let analysis = ctx.analysis;
+    let pointer_type = ctx.pointer_type;
+    let instruction = &chunk.instructions[pc];
     let env = &analysis.env_at[pc];
+    let after = env_after_step(chunk, analysis, pc);
+
     match instruction {
         Instruction::Const { dst, constant } => {
-            let value = match chunk.constants.get(*constant as usize) {
-                Some(Constant::Number(number)) => builder.ins().f64const(*number),
-                Some(Constant::Boolean(flag)) => {
-                    builder.ins().f64const(if *flag { 1.0 } else { 0.0 })
+            match chunk.constants.get(*constant as usize) {
+                Some(Constant::String(_)) | Some(Constant::BigInt(_)) => {
+                    // Heap/StringConst destination: the preboxed constant is
+                    // cloned into the frame slot; the ghost var keeps its
+                    // entry placeholder so every flush still defines it.
+                    let dst_slot = ctx.slot(builder, *dst);
+                    let index = slot_i(builder, pointer_type, *constant as usize);
+                    builder.ins().call(
+                        ctx.refs.get("set_const"),
+                        &[ctx.registers_param, dst_slot, ctx.constants_param, index],
+                    );
                 }
-                Some(Constant::Null) => builder.ins().f64const(0.0),
-                Some(Constant::Undefined) => builder.ins().f64const(f64::NAN),
-                Some(Constant::String(_)) => builder.ins().f64const(0.0),
-                Some(Constant::BigInt(_)) | None => {
+                Some(_) => {
+                    let value = match &chunk.constants[*constant as usize] {
+                        Constant::Number(number) => builder.ins().f64const(*number),
+                        Constant::Boolean(flag) => {
+                            builder.ins().f64const(if *flag { 1.0 } else { 0.0 })
+                        }
+                        Constant::Null => builder.ins().f64const(RegKind::Null.placeholder()),
+                        Constant::Undefined => undefined_placeholder(builder),
+                        _ => unreachable!("string/bigint handled above"),
+                    };
+                    builder.def_var(ctx.vars[*dst as usize], value);
+                    // Rule W: a slot-resident destination also receives the
+                    // exact runtime value so the slot stays authoritative
+                    // and its var stays in sync.
+                    if analysis.slot_resident[*dst as usize] {
+                        let kind = after[*dst as usize];
+                        let tag = kind.tag_code().expect("constant defines a tagged kind");
+                        let dst_slot = ctx.slot(builder, *dst);
+                        let tag_value = iconst_i32(builder, tag);
+                        builder.ins().call(
+                            ctx.refs.get("set_register"),
+                            &[ctx.registers_param, dst_slot, value, tag_value],
+                        );
+                    }
+                }
+                None => {
                     return Err(JitCompileError::UnsupportedChunkShape(
-                        "constant outside the native set",
+                        "constant index out of range",
                     ));
                 }
-            };
-            builder.def_var(vars[*dst as usize], value);
-            Ok(())
+            }
+            Ok(false)
         }
         Instruction::LoadReg { dst, slot } | Instruction::Move { dst, src: slot } => {
-            let value = builder.use_var(vars[*slot as usize]);
-            builder.def_var(vars[*dst as usize], value);
-            Ok(())
+            let dst_register = *dst;
+            let src_register = *slot;
+            let src_kind = env[src_register as usize];
+            if is_cell_local(chunk, src_register) {
+                // Cell read: cell_load writes the heap value into the
+                // destination slot; the destination is always slot-resident.
+                let dst_slot = ctx.slot(builder, dst_register);
+                let src_slot = ctx.slot(builder, src_register);
+                let call = builder.ins().call(
+                    ctx.refs.get("cell_load"),
+                    &[
+                        ctx.registers_param,
+                        ctx.cells_param,
+                        ctx.cell_count_param,
+                        dst_slot,
+                        src_slot,
+                    ],
+                );
+                finish_fallible(builder, ctx, pc, call);
+            } else if analysis.slot_resident[dst_register as usize] {
+                // Rule W/M: the destination slot receives the source value
+                // and the var stays in sync for SSA-classified kinds.
+                ensure_in_slot_raw(builder, ctx, src_register, src_kind);
+                let dst_slot = ctx.slot(builder, dst_register);
+                let src_slot = ctx.slot(builder, src_register);
+                builder.ins().call(
+                    ctx.refs.get("slot_copy"),
+                    &[ctx.registers_param, dst_slot, src_slot],
+                );
+                let value = builder.use_var(ctx.vars[src_register as usize]);
+                builder.def_var(ctx.vars[dst_register as usize], value);
+            } else {
+                // Non-resident destination: the value is the CLIF var (SSA
+                // kinds copy the var; a TypeOfTag copy is a placeholder —
+                // its flush writes the token from the destination's own tag,
+                // which is the same tag).
+                let value = builder.use_var(ctx.vars[src_register as usize]);
+                builder.def_var(ctx.vars[dst_register as usize], value);
+            }
+            Ok(false)
         }
         Instruction::StoreReg { slot, src } => {
-            let value = builder.use_var(vars[*src as usize]);
-            builder.def_var(vars[*slot as usize], value);
-            Ok(())
+            let dst_register = *slot;
+            let src_register = *src;
+            let src_kind = env[src_register as usize];
+            if is_cell_local(chunk, dst_register) {
+                ensure_in_slot_raw(builder, ctx, src_register, src_kind);
+                let dst_slot = ctx.slot(builder, dst_register);
+                let src_slot = ctx.slot(builder, src_register);
+                let call = builder.ins().call(
+                    ctx.refs.get("cell_store"),
+                    &[
+                        ctx.registers_param,
+                        ctx.cells_param,
+                        ctx.cell_count_param,
+                        dst_slot,
+                        src_slot,
+                    ],
+                );
+                finish_fallible(builder, ctx, pc, call);
+            } else if analysis.slot_resident[dst_register as usize] {
+                ensure_in_slot_raw(builder, ctx, src_register, src_kind);
+                let dst_slot = ctx.slot(builder, dst_register);
+                let src_slot = ctx.slot(builder, src_register);
+                builder.ins().call(
+                    ctx.refs.get("slot_copy"),
+                    &[ctx.registers_param, dst_slot, src_slot],
+                );
+                // Keep the var in sync (rule W): reads that take the SSA path
+                // (`Binary` numeric fast path, etc.) go through it.
+                let value = builder.use_var(ctx.vars[src_register as usize]);
+                builder.def_var(ctx.vars[dst_register as usize], value);
+            } else {
+                // Non-resident destination: the var is authoritative and the
+                // source kind is SSA or TypeOfTag (slot kinds make the
+                // destination slot-resident).
+                let value = builder.use_var(ctx.vars[src_register as usize]);
+                builder.def_var(ctx.vars[dst_register as usize], value);
+            }
+            Ok(false)
+        }
+        Instruction::InitReg { slot, src } => {
+            let dst_register = *slot;
+            let src_register = *src;
+            ensure_in_slot_raw(builder, ctx, src_register, env[src_register as usize]);
+            let dst_slot = ctx.slot(builder, dst_register);
+            let src_slot = ctx.slot(builder, src_register);
+            let call = if is_cell_local(chunk, dst_register) {
+                builder.ins().call(
+                    ctx.refs.get("cell_init"),
+                    &[
+                        ctx.registers_param,
+                        ctx.cells_param,
+                        ctx.cell_count_param,
+                        dst_slot,
+                        src_slot,
+                    ],
+                )
+            } else {
+                builder.ins().call(
+                    ctx.refs.get("local_init"),
+                    &[ctx.vm_param, ctx.registers_param, dst_slot, src_slot],
+                )
+            };
+            finish_fallible(builder, ctx, pc, call);
+            // Sync the var (rule W) whenever the source kind is SSA; the
+            // helper's slot write is the authority for resident destinations
+            // and the var read-back is what SSA-path consumers expect.
+            let value = builder.use_var(ctx.vars[src_register as usize]);
+            builder.def_var(ctx.vars[dst_register as usize], value);
+            Ok(false)
+        }
+        Instruction::ResetLexical { slots } => {
+            if slots.is_empty() {
+                return Ok(false);
+            }
+            // The helper replaces cell slots with fresh uninitialized cells
+            // and clears non-cell registers; the slot list travels through a
+            // stack slot of `u32`s.
+            let reset_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (4 * slots.len()) as u32,
+                2,
+            ));
+            for (offset, slot) in slots.iter().enumerate() {
+                let value = iconst_i32(builder, *slot as i32);
+                builder
+                    .ins()
+                    .stack_store(value, reset_slot, (4 * offset) as i32);
+            }
+            let reset_ptr = builder.ins().stack_addr(pointer_type, reset_slot, 0);
+            let n_value = slot_i(builder, pointer_type, slots.len());
+            let call = builder.ins().call(
+                ctx.refs.get("reset_lexical"),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    ctx.cells_param,
+                    ctx.cell_count_param,
+                    reset_ptr,
+                    n_value,
+                ],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            // After a reset every listed register is Undefined in both the
+            // slot and the var.
+            for slot in slots {
+                let placeholder = undefined_placeholder(builder);
+                builder.def_var(ctx.vars[*slot as usize], placeholder);
+            }
+            Ok(false)
         }
         Instruction::Pop { src } => {
-            let value = builder.ins().f64const(RegKind::Undefined.placeholder());
-            builder.def_var(vars[*src as usize], value);
-            Ok(())
+            let register = *src;
+            let placeholder = undefined_placeholder(builder);
+            builder.def_var(ctx.vars[register as usize], placeholder);
+            if analysis.slot_resident[register as usize] {
+                // kind 0 is Undefined.
+                let slot = ctx.slot(builder, register);
+                let placeholder = undefined_placeholder(builder);
+                let undefined_kind = iconst_i32(builder, 0);
+                builder.ins().call(
+                    ctx.refs.get("set_register"),
+                    &[ctx.registers_param, slot, placeholder, undefined_kind],
+                );
+            }
+            Ok(false)
         }
         Instruction::Binary { dst, op, lhs, rhs } => {
-            let left = builder.use_var(vars[*lhs as usize]);
-            let right = builder.use_var(vars[*rhs as usize]);
+            let dst_register = *dst;
             let left_kind = env[*lhs as usize];
             let right_kind = env[*rhs as usize];
-            let result =
-                lower_binary(builder, chunk, op, left_kind, right_kind, left, right, refs)?;
-            builder.def_var(vars[*dst as usize], result);
-            Ok(())
+            // SSA fast path (stage A numeric lowering plus the typeof/string
+            // fold) or a compile-time fold; both leave a CLIF value in the
+            // var, so a slot-resident destination is shadowed with rule W.
+            let foldable = matches!(op, BinaryOp::StrictEq | BinaryOp::StrictNe)
+                && matches!(
+                    (left_kind, right_kind),
+                    (RegKind::TypeOfTag(_), RegKind::StringConst(_))
+                        | (RegKind::StringConst(_), RegKind::TypeOfTag(_))
+                        | (RegKind::StringConst(_), RegKind::StringConst(_))
+                );
+            if left_kind.is_numeric_like() && right_kind.is_numeric_like() || foldable {
+                let left = builder.use_var(ctx.vars[*lhs as usize]);
+                let right = builder.use_var(ctx.vars[*rhs as usize]);
+                let result = lower_binary(
+                    builder, chunk, op, left_kind, right_kind, left, right, ctx.refs,
+                )?;
+                builder.def_var(ctx.vars[dst_register as usize], result);
+                if analysis.slot_resident[dst_register as usize] {
+                    let kind = after[dst_register as usize];
+                    let tag = kind.tag_code().expect("binary result carries a tag");
+                    let dst_slot = ctx.slot(builder, dst_register);
+                    let tag_value = iconst_i32(builder, tag);
+                    builder.ins().call(
+                        ctx.refs.get("set_register"),
+                        &[ctx.registers_param, dst_slot, result, tag_value],
+                    );
+                }
+                return Ok(false);
+            }
+            // Helper path: materialise both operands and call `add` (string
+            // concat) or `binary`; the destination kind is Heap so the ghost
+            // var is never read.
+            ensure_in_slot_raw(builder, ctx, *lhs, left_kind);
+            ensure_in_slot_raw(builder, ctx, *rhs, right_kind);
+            let dst_slot = ctx.slot(builder, dst_register);
+            let lhs_slot = ctx.slot(builder, *lhs);
+            let rhs_slot = ctx.slot(builder, *rhs);
+            let call = if matches!(op, BinaryOp::Add) {
+                builder.ins().call(
+                    ctx.refs.get("add"),
+                    &[ctx.registers_param, dst_slot, lhs_slot, rhs_slot],
+                )
+            } else {
+                let op_code = iconst_i32(builder, *op as u8 as i32);
+                builder.ins().call(
+                    ctx.refs.get("binary"),
+                    &[ctx.registers_param, dst_slot, op_code, lhs_slot, rhs_slot],
+                )
+            };
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
         }
         Instruction::Unary { dst, op, src } => {
-            let operand = builder.use_var(vars[*src as usize]);
-            let kind = env[*src as usize];
-            let result = lower_unary(builder, chunk, op, kind, operand, refs)?;
-            builder.def_var(vars[*dst as usize], result);
-            Ok(())
+            let dst_register = *dst;
+            let src_kind = env[*src as usize];
+            let result_is_heap = match src_kind {
+                RegKind::Undefined | RegKind::Null | RegKind::Number | RegKind::Boolean => false,
+                RegKind::TypeOfTag(_) => matches!(op, UnaryOp::TypeOf),
+                RegKind::StringConst(_) => !matches!(op, UnaryOp::Not),
+                RegKind::Heap | RegKind::Unknown => true,
+            };
+            if !result_is_heap {
+                // Stage-A path: a CLIF value in the var, plus the rule W
+                // slot shadow (TypeOfTag writes the token, numbers/booleans
+                // write a tagged f64).
+                let operand = builder.use_var(ctx.vars[*src as usize]);
+                let result = lower_unary(builder, chunk, op, src_kind, operand, ctx.refs)?;
+                builder.def_var(ctx.vars[dst_register as usize], result);
+                if analysis.slot_resident[dst_register as usize] {
+                    let kind = after[dst_register as usize];
+                    match kind {
+                        RegKind::TypeOfTag(tag) => {
+                            let dst_slot = ctx.slot(builder, dst_register);
+                            let tag_value = iconst_i32(builder, i32::from(tag));
+                            builder.ins().call(
+                                ctx.refs.get("set_register_typeof"),
+                                &[ctx.registers_param, dst_slot, tag_value],
+                            );
+                        }
+                        _ => {
+                            let tag = kind.tag_code().expect("unary result carries a tag");
+                            let dst_slot = ctx.slot(builder, dst_register);
+                            let tag_value = iconst_i32(builder, tag);
+                            builder.ins().call(
+                                ctx.refs.get("set_register"),
+                                &[ctx.registers_param, dst_slot, result, tag_value],
+                            );
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+            // Helper path: materialise the source, apply `unary` on the slot;
+            // the destination kind is Heap so the ghost var is never read.
+            ensure_in_slot_raw(builder, ctx, *src, src_kind);
+            let dst_slot = ctx.slot(builder, dst_register);
+            let src_slot = ctx.slot(builder, *src);
+            let op_code = iconst_i32(builder, *op as u8 as i32);
+            let call = builder.ins().call(
+                ctx.refs.get("unary"),
+                &[ctx.registers_param, dst_slot, op_code, src_slot],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
         }
         Instruction::Jump { target } => {
-            let target = branch_block(analysis, clif_blocks, *target as usize)?;
-            builder.ins().jump(target, &[]);
-            Ok(())
+            let taken = branch_block(analysis, clif_blocks, *target as usize)?;
+            builder.ins().jump(taken, &[]);
+            Ok(true)
         }
         Instruction::JumpIfFalse { condition, target }
         | Instruction::JumpIfTrue { condition, target } => {
             let truthy_target = matches!(instruction, Instruction::JumpIfTrue { .. });
-            let condition_value = builder.use_var(vars[*condition as usize]);
-            let kind = env[*condition as usize];
             let taken = branch_block(analysis, clif_blocks, *target as usize)?;
             // The fall-through edge continues at the next instruction, or off
-            // the end of the stream (reproducing the interpreter's
-            // out-of-range-pc error through the fall-through deopt).
-            let fallthrough = if pc + 1 < chunk.instructions.len() {
-                branch_block(analysis, clif_blocks, pc + 1)?
+            // the end of the stream (reproducing the interpreter's out-of-range
+            // pc error through the fall-through deopt).
+            let next_block = if pc + 1 < chunk.instructions.len() {
+                let index = analysis.block_of[pc + 1];
+                if index == usize::MAX {
+                    return Err(JitCompileError::UnsupportedChunkShape(
+                        "branch fall-through leads to an unanalyzed block",
+                    ));
+                }
+                clif_blocks[index]
             } else {
                 fallthrough_deopt_block
             };
-            match kind {
+            let cond_register = *condition;
+            let cond_kind = env[cond_register as usize];
+            if analysis.slot_resident[cond_register as usize] {
+                // The frame slot is authoritative: the helper decides
+                // truthiness.
+                let cond_slot = ctx.slot(builder, cond_register);
+                let flag_call = builder
+                    .ins()
+                    .call(ctx.refs.get("truthy"), &[ctx.registers_param, cond_slot]);
+                let flag_value = builder.inst_results(flag_call)[0];
+                let zero = iconst_i32(builder, 0);
+                let truthy_flag = builder.ins().icmp(IntCC::NotEqual, flag_value, zero);
+                emit_truthy_branch(builder, truthy_flag, truthy_target, taken, next_block);
+                return Ok(true);
+            }
+            match cond_kind {
                 RegKind::Number | RegKind::Boolean => {
+                    let value = builder.use_var(ctx.vars[cond_register as usize]);
                     let zero = builder.ins().f64const(0.0);
-                    let truthy =
-                        builder
-                            .ins()
-                            .fcmp(FloatCC::OrderedNotEqual, condition_value, zero);
-                    if truthy_target {
-                        builder.ins().brif(truthy, taken, &[], fallthrough, &[]);
-                    } else {
-                        builder.ins().brif(truthy, fallthrough, &[], taken, &[]);
-                    }
+                    let truthy_flag = builder.ins().fcmp(FloatCC::OrderedNotEqual, value, zero);
+                    emit_truthy_branch(builder, truthy_flag, truthy_target, taken, next_block);
+                    Ok(true)
                 }
-                RegKind::Null | RegKind::Undefined => {
-                    // `null` and `undefined` are falsy: JumpIfFalse always
-                    // takes the target, JumpIfTrue always falls through.
+                // `null`/`undefined` are falsy; a typeof token string is
+                // truthy — constant branches, no helper needed.
+                RegKind::Null | RegKind::Undefined | RegKind::TypeOfTag(_) => {
                     if truthy_target {
-                        builder.ins().jump(fallthrough, &[]);
-                    } else {
                         builder.ins().jump(taken, &[]);
+                    } else {
+                        builder.ins().jump(next_block, &[]);
                     }
+                    Ok(true)
                 }
-                _ => {
-                    return Err(JitCompileError::UnsupportedChunkShape(
-                        "non-flushable branch condition",
-                    ));
+                RegKind::StringConst(_) | RegKind::Heap | RegKind::Unknown => {
+                    unreachable!("slot-resident kinds are handled through the truthy helper")
                 }
             }
-            Ok(())
         }
         Instruction::Return { src } => {
-            let kind = env[*src as usize];
-            let value = builder.use_var(vars[*src as usize]);
-            emit_boxed_return(builder, kind, Some(value), out_param, refs);
-            Ok(())
+            let src_register = *src;
+            let kind = env[src_register as usize];
+            if analysis.slot_resident[src_register as usize] {
+                let src_slot = ctx.slot(builder, src_register);
+                builder.ins().call(
+                    ctx.refs.get("return_slot"),
+                    &[ctx.registers_param, src_slot, ctx.out_param],
+                );
+                let zero = iconst_i32(builder, 0);
+                builder.ins().return_(&[zero]);
+            } else {
+                let value = builder.use_var(ctx.vars[src_register as usize]);
+                emit_boxed_return(builder, kind, Some(value), ctx.out_param, ctx.refs);
+            }
+            Ok(true)
         }
         Instruction::ReturnUndefined => {
-            emit_boxed_return(builder, RegKind::Undefined, None, out_param, refs);
-            Ok(())
+            builder
+                .ins()
+                .call(ctx.refs.get("box_undefined"), &[ctx.out_param]);
+            let zero = iconst_i32(builder, 0);
+            builder.ins().return_(&[zero]);
+            Ok(true)
+        }
+        Instruction::GetGlobal { dst, name }
+        | Instruction::GetGlobalOrUndefined { dst, name }
+        | Instruction::TypeOfGlobal { dst, name } => {
+            let helper: &'static str = match instruction {
+                Instruction::GetGlobal { .. } => "get_global",
+                Instruction::GetGlobalOrUndefined { .. } => "get_global_or_undefined",
+                _ => "typeof_global",
+            };
+            let name_idx = slot_i(builder, pointer_type, *name as usize);
+            let dst_slot = ctx.slot(builder, *dst);
+            let call = builder.ins().call(
+                ctx.refs.get(helper),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    dst_slot,
+                    ctx.constants_param,
+                    name_idx,
+                ],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::MakeFunction { dst, function } => {
+            let index = iconst_i32(builder, *function as i32);
+            let dst_slot = ctx.slot(builder, *dst);
+            let call = builder.ins().call(
+                ctx.refs.get("make_function"),
+                &[ctx.vm_param, ctx.registers_param, dst_slot, index],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::NewObject { dst } => {
+            let dst_slot = ctx.slot(builder, *dst);
+            let call = builder.ins().call(
+                ctx.refs.get("new_object"),
+                &[ctx.vm_param, ctx.registers_param, dst_slot],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::NewArray { dst, length } => {
+            let length = iconst_i32(builder, *length as i32);
+            let dst_slot = ctx.slot(builder, *dst);
+            let call = builder.ins().call(
+                ctx.refs.get("new_array"),
+                &[ctx.vm_param, ctx.registers_param, dst_slot, length],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::GetProp { dst, object, name } => {
+            ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
+            let name_idx = slot_i(builder, pointer_type, *name as usize);
+            let dst_slot = ctx.slot(builder, *dst);
+            let object_slot = ctx.slot(builder, *object);
+            let call = builder.ins().call(
+                ctx.refs.get("get_prop"),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    dst_slot,
+                    object_slot,
+                    ctx.constants_param,
+                    name_idx,
+                ],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::SetProp { object, name, src }
+        | Instruction::DefineProp { object, name, src } => {
+            let helper: &'static str = if matches!(instruction, Instruction::DefineProp { .. }) {
+                "define_prop"
+            } else {
+                "set_prop"
+            };
+            ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
+            ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
+            let name_idx = slot_i(builder, pointer_type, *name as usize);
+            let object_slot = ctx.slot(builder, *object);
+            let src_slot = ctx.slot(builder, *src);
+            let call = builder.ins().call(
+                ctx.refs.get(helper),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    object_slot,
+                    ctx.constants_param,
+                    name_idx,
+                    src_slot,
+                ],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::GetElem { dst, object, key } => {
+            ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
+            ensure_in_slot_raw(builder, ctx, *key, env[*key as usize]);
+            let dst_slot = ctx.slot(builder, *dst);
+            let object_slot = ctx.slot(builder, *object);
+            let key_slot = ctx.slot(builder, *key);
+            let call = builder.ins().call(
+                ctx.refs.get("get_elem"),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    dst_slot,
+                    object_slot,
+                    key_slot,
+                ],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::SetElem { object, key, src } => {
+            ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
+            ensure_in_slot_raw(builder, ctx, *key, env[*key as usize]);
+            ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
+            let object_slot = ctx.slot(builder, *object);
+            let key_slot = ctx.slot(builder, *key);
+            let src_slot = ctx.slot(builder, *src);
+            let call = builder.ins().call(
+                ctx.refs.get("set_elem"),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    object_slot,
+                    key_slot,
+                    src_slot,
+                ],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::ToPropertyKey { dst, src } => {
+            ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
+            let dst_slot = ctx.slot(builder, *dst);
+            let src_slot = ctx.slot(builder, *src);
+            let call = builder.ins().call(
+                ctx.refs.get("to_property_key"),
+                &[ctx.registers_param, dst_slot, src_slot],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::GetUpvalue { dst, index } => {
+            let index = slot_i(builder, pointer_type, *index as usize);
+            let dst_slot = ctx.slot(builder, *dst);
+            let call = builder.ins().call(
+                ctx.refs.get("get_upvalue"),
+                &[
+                    ctx.registers_param,
+                    dst_slot,
+                    ctx.upvalues_param,
+                    ctx.upvalue_count_param,
+                    index,
+                ],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::SetUpvalue { index, src } => {
+            ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
+            let index = slot_i(builder, pointer_type, *index as usize);
+            let src_slot = ctx.slot(builder, *src);
+            let call = builder.ins().call(
+                ctx.refs.get("set_upvalue"),
+                &[
+                    ctx.registers_param,
+                    src_slot,
+                    ctx.upvalues_param,
+                    ctx.upvalue_count_param,
+                    index,
+                ],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::Call {
+            dst,
+            function,
+            args,
+        } => {
+            lower_call(builder, ctx, pc, "call", None, *dst, *function, args)?;
+            Ok(false)
+        }
+        Instruction::CallMethod {
+            dst,
+            function,
+            this,
+            args,
+        } => {
+            lower_call(
+                builder,
+                ctx,
+                pc,
+                "call_method",
+                Some(*this),
+                *dst,
+                *function,
+                args,
+            )?;
+            Ok(false)
         }
         _ => Err(JitCompileError::UnsupportedChunkShape(
             "instruction outside the native set",
         )),
+    }
+}
+
+/// Emits a conditional branch on a computed truthiness: `truthy_target` picks
+/// the taken edge, the else edge is the fall-through block.
+fn emit_truthy_branch(
+    builder: &mut FunctionBuilder<'_>,
+    truthy: Value,
+    truthy_target: bool,
+    taken: Block,
+    next: Block,
+) {
+    if truthy_target {
+        builder.ins().brif(truthy, taken, &[], next, &[]);
+    } else {
+        builder.ins().brif(truthy, next, &[], taken, &[]);
     }
 }
 
@@ -977,8 +1596,240 @@ fn branch_block(
     Ok(clif_blocks[index])
 }
 
+/// Lowers `Call`/`CallMethod`: every operand is materialised into its slot,
+/// the argument register indices travel through a stack slot of `u32`s, and
+/// the helper dispatches through `Vm::jit_fast_call`.
+fn lower_call(
+    builder: &mut FunctionBuilder<'_>,
+    ctx: &Ctx<'_>,
+    pc: usize,
+    helper: &'static str,
+    this: Option<u32>,
+    dst: u32,
+    function: u32,
+    args: &[u32],
+) -> Result<(), JitCompileError> {
+    let env = &ctx.analysis.env_at[pc];
+    for register in std::iter::once(function)
+        .chain(this)
+        .chain(args.iter().copied())
+    {
+        ensure_in_slot_raw(builder, ctx, register, env[register as usize]);
+    }
+    let function_slot = ctx.slot(builder, function);
+    let dst_slot = ctx.slot(builder, dst);
+    let (args_ptr, n_args) = if args.is_empty() {
+        let null_ptr = builder.ins().iconst(ctx.pointer_type, 0);
+        (null_ptr, 0usize)
+    } else {
+        let args_slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (4 * args.len()) as u32,
+            2,
+        ));
+        for (offset, arg) in args.iter().enumerate() {
+            let value = iconst_i32(builder, *arg as i32);
+            builder
+                .ins()
+                .stack_store(value, args_slot, (4 * offset) as i32);
+        }
+        let ptr = builder.ins().stack_addr(ctx.pointer_type, args_slot, 0);
+        (ptr, args.len())
+    };
+    let n_args_value = slot_i(builder, ctx.pointer_type, n_args);
+    let call = match this {
+        Some(receiver) => {
+            let this_slot = ctx.slot(builder, receiver);
+            builder.ins().call(
+                ctx.refs.get(helper),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    dst_slot,
+                    function_slot,
+                    this_slot,
+                    n_args_value,
+                    args_ptr,
+                ],
+            )
+        }
+        None => builder.ins().call(
+            ctx.refs.get(helper),
+            &[
+                ctx.vm_param,
+                ctx.registers_param,
+                dst_slot,
+                function_slot,
+                n_args_value,
+                args_ptr,
+            ],
+        ),
+    };
+    finish_fallible(builder, ctx, pc, call);
+    Ok(())
+}
+
+/// Materialises `register`'s current value into its frame slot (rule M) when
+/// the register is not slot-resident; the slot is authoritative otherwise.
+fn ensure_in_slot_raw(
+    builder: &mut FunctionBuilder<'_>,
+    ctx: &Ctx<'_>,
+    register: u32,
+    kind: RegKind,
+) {
+    if ctx.analysis.slot_resident[register as usize] {
+        return;
+    }
+    let slot = ctx.slot(builder, register);
+    match kind {
+        RegKind::Undefined | RegKind::Null | RegKind::Number | RegKind::Boolean => {
+            let tag = kind.tag_code().expect("numeric kinds carry a tag");
+            let value = builder.use_var(ctx.vars[register as usize]);
+            let tag_value = iconst_i32(builder, tag);
+            builder.ins().call(
+                ctx.refs.get("set_register"),
+                &[ctx.registers_param, slot, value, tag_value],
+            );
+        }
+        RegKind::TypeOfTag(tag) => {
+            let tag_value = iconst_i32(builder, i32::from(tag));
+            builder.ins().call(
+                ctx.refs.get("set_register_typeof"),
+                &[ctx.registers_param, slot, tag_value],
+            );
+        }
+        RegKind::StringConst(index) => {
+            let index = slot_i(builder, ctx.pointer_type, index as usize);
+            builder.ins().call(
+                ctx.refs.get("set_const"),
+                &[ctx.registers_param, slot, ctx.constants_param, index],
+            );
+        }
+        RegKind::Heap | RegKind::Unknown => {
+            unreachable!("slot-resident kind on a non-resident register ({register})")
+        }
+    }
+}
+
+/// Emits the ownership-assigning boxing helper call for a `Return` of `kind`,
+/// then `return 0` (success).
+fn emit_boxed_return(
+    builder: &mut FunctionBuilder<'_>,
+    kind: RegKind,
+    value: Option<Value>,
+    out_param: Value,
+    refs: &HelperRefs,
+) {
+    match kind {
+        RegKind::Number => {
+            let operand = value.unwrap_or_else(|| builder.ins().f64const(f64::NAN));
+            builder
+                .ins()
+                .call(refs.get("box_number"), &[out_param, operand]);
+        }
+        RegKind::Boolean => {
+            let operand = value.unwrap_or_else(|| builder.ins().f64const(0.0));
+            let flag = builder.ins().fcvt_to_sint_sat(types::I32, operand);
+            builder
+                .ins()
+                .call(refs.get("box_boolean"), &[out_param, flag]);
+        }
+        RegKind::Null => {
+            builder.ins().call(refs.get("box_null"), &[out_param]);
+        }
+        RegKind::Undefined => {
+            builder.ins().call(refs.get("box_undefined"), &[out_param]);
+        }
+        // Slot-resident kinds return through `return_slot` (the frame slot is
+        // authoritative); no other kind is reachable in this arm.
+        RegKind::Unknown | RegKind::TypeOfTag(_) | RegKind::StringConst(_) | RegKind::Heap => {
+            unreachable!("native Return never has a slot-resident kind")
+        }
+    }
+    let zero = builder.ins().iconst(types::I32, 0);
+    builder.ins().return_(&[zero]);
+}
+
+/// Converts an `i8` condition into the 0/1 `f64` boolean placeholder.
+fn select_bool(builder: &mut FunctionBuilder<'_>, condition: Value) -> Value {
+    let one = builder.ins().f64const(1.0);
+    let zero = builder.ins().f64const(0.0);
+    builder.ins().select(condition, one, zero)
+}
+
+fn call_binary_helper(
+    builder: &mut FunctionBuilder<'_>,
+    helper: FuncRef,
+    left: Value,
+    right: Value,
+) -> Value {
+    let call = builder.ins().call(helper, &[left, right]);
+    builder.inst_results(call)[0]
+}
+
+fn call_int_helper(builder: &mut FunctionBuilder<'_>, helper: FuncRef, value: Value) -> Value {
+    let call = builder.ins().call(helper, &[value]);
+    builder.inst_results(call)[0]
+}
+
+/// The strict-equality class of an SSA numeric-like kind. Each variant is a
+/// separate class so `true === 1` (different classes, different placeholder
+/// ranges) never compares equal through the f64 path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrictClass {
+    Undefined,
+    Null,
+    Number,
+    Boolean,
+}
+
+fn strict_class(kind: RegKind) -> StrictClass {
+    match kind {
+        RegKind::Number => StrictClass::Number,
+        RegKind::Boolean => StrictClass::Boolean,
+        RegKind::Null => StrictClass::Null,
+        RegKind::Undefined => StrictClass::Undefined,
+        RegKind::Unknown | RegKind::TypeOfTag(_) | RegKind::StringConst(_) | RegKind::Heap => {
+            unreachable!("strict_class is only queried for numeric-like kinds")
+        }
+    }
+}
+
 /// Lowers a `Native`-classified `Binary` operation to its placeholder result.
-#[allow(clippy::too_many_arguments)]
+/// Only the stage-A SSA/fold shapes reach this helper (the caller routes every
+/// other shape to the helper path with slot operands).
+/// `ToInt32(x)` with the design-§8 inline fast path: a finite double in
+/// `[-2^31, 2^31)` converts exactly through `fcvt_to_sint_sat` (the guard is
+/// sound because saturation only differs from truncation outside the range);
+/// anything else (NaN, ±∞, out-of-range) delegates to `jit_helper_to_int32`.
+fn lower_to_int32(builder: &mut FunctionBuilder<'_>, refs: &HelperRefs, value: Value) -> Value {
+    let neg_bound = builder.ins().f64const(-2_147_483_648.0);
+    let pos_bound = builder.ins().f64const(2_147_483_648.0);
+    let ge = builder
+        .ins()
+        .fcmp(FloatCC::GreaterThanOrEqual, value, neg_bound);
+    let lt = builder.ins().fcmp(FloatCC::LessThan, value, pos_bound);
+    let in_range = builder.ins().band(ge, lt);
+    let fast_block = builder.create_block();
+    let slow_block = builder.create_block();
+    let merge_block = builder.create_block();
+    builder.append_block_param(merge_block, types::I32);
+    builder
+        .ins()
+        .brif(in_range, fast_block, &[], slow_block, &[]);
+    builder.switch_to_block(fast_block);
+    let fast = builder.ins().fcvt_to_sint_sat(types::I32, value);
+    let arg = BlockArg::from(fast);
+    builder.ins().jump(merge_block, &[arg]);
+    builder.switch_to_block(slow_block);
+    let slow_call = builder.ins().call(refs.get("to_int32"), &[value]);
+    let slow = builder.inst_results(slow_call)[0];
+    let arg = BlockArg::from(slow);
+    builder.ins().jump(merge_block, &[arg]);
+    builder.switch_to_block(merge_block);
+    builder.block_params(merge_block)[0]
+}
+
 fn lower_binary(
     builder: &mut FunctionBuilder<'_>,
     chunk: &Chunk,
@@ -995,14 +1846,50 @@ fn lower_binary(
             BinaryOp::Sub => Ok(builder.ins().fsub(left, right)),
             BinaryOp::Mul => Ok(builder.ins().fmul(left, right)),
             BinaryOp::Div => Ok(builder.ins().fdiv(left, right)),
-            BinaryOp::Rem => Ok(call_binary_helper(builder, refs.rem, left, right)),
-            BinaryOp::Pow => Ok(call_binary_helper(builder, refs.pow, left, right)),
-            BinaryOp::BitAnd => Ok(call_binary_helper(builder, refs.bit_and, left, right)),
-            BinaryOp::BitOr => Ok(call_binary_helper(builder, refs.bit_or, left, right)),
-            BinaryOp::BitXor => Ok(call_binary_helper(builder, refs.bit_xor, left, right)),
-            BinaryOp::Shl => Ok(call_binary_helper(builder, refs.shl, left, right)),
-            BinaryOp::Shr => Ok(call_binary_helper(builder, refs.shr, left, right)),
-            BinaryOp::UShr => Ok(call_binary_helper(builder, refs.ushr, left, right)),
+            BinaryOp::Rem => Ok(call_binary_helper(builder, refs.get("rem"), left, right)),
+            BinaryOp::Pow => Ok(call_binary_helper(builder, refs.get("pow"), left, right)),
+            BinaryOp::BitAnd => {
+                let li = lower_to_int32(builder, refs, left);
+                let ri = lower_to_int32(builder, refs, right);
+                let banded = builder.ins().band(li, ri);
+                Ok(builder.ins().fcvt_from_sint(types::F64, banded))
+            }
+            BinaryOp::BitOr => {
+                let li = lower_to_int32(builder, refs, left);
+                let ri = lower_to_int32(builder, refs, right);
+                let bored = builder.ins().bor(li, ri);
+                Ok(builder.ins().fcvt_from_sint(types::F64, bored))
+            }
+            BinaryOp::BitXor => {
+                let li = lower_to_int32(builder, refs, left);
+                let ri = lower_to_int32(builder, refs, right);
+                let xored = builder.ins().bxor(li, ri);
+                Ok(builder.ins().fcvt_from_sint(types::F64, xored))
+            }
+            BinaryOp::Shl => {
+                let li = lower_to_int32(builder, refs, left);
+                let ri = lower_to_int32(builder, refs, right);
+                let mask = iconst_i32(builder, 31);
+                let shift = builder.ins().band(ri, mask);
+                let shifted = builder.ins().ishl(li, shift);
+                Ok(builder.ins().fcvt_from_sint(types::F64, shifted))
+            }
+            BinaryOp::Shr => {
+                let li = lower_to_int32(builder, refs, left);
+                let ri = lower_to_int32(builder, refs, right);
+                let mask = iconst_i32(builder, 31);
+                let shift = builder.ins().band(ri, mask);
+                let shifted = builder.ins().sshr(li, shift);
+                Ok(builder.ins().fcvt_from_sint(types::F64, shifted))
+            }
+            BinaryOp::UShr => {
+                let li = lower_to_int32(builder, refs, left);
+                let ri = lower_to_int32(builder, refs, right);
+                let mask = iconst_i32(builder, 31);
+                let shift = builder.ins().band(ri, mask);
+                let shifted = builder.ins().ushr(li, shift);
+                Ok(builder.ins().fcvt_from_uint(types::F64, shifted))
+            }
             BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
                 let code = match op {
                     BinaryOp::Less => FloatCC::LessThan,
@@ -1021,7 +1908,7 @@ fn lower_binary(
                     return Ok(bool_placeholder(builder, !want_equal));
                 }
                 match left_class {
-                    StrictClass::Null | StrictClass::Undefined => {
+                    StrictClass::Undefined | StrictClass::Null => {
                         Ok(bool_placeholder(builder, want_equal))
                     }
                     StrictClass::Number | StrictClass::Boolean => {
@@ -1044,8 +1931,8 @@ fn lower_binary(
         };
     }
 
-    // Non-numeric operands: cfg only classifies StrictEq/StrictNe over
-    // `TypeOfTag`/`StringConst` combinations as native.
+    // Non-numeric operands: only StrictEq/StrictNe over typeof-token /
+    // string-constant combinations are folded here.
     match (&left_kind, &right_kind) {
         (RegKind::TypeOfTag(tag), RegKind::StringConst(index))
         | (RegKind::StringConst(index), RegKind::TypeOfTag(tag)) => {
@@ -1100,29 +1987,10 @@ fn lower_binary(
     }
 }
 
-/// Converts an `i8` condition into the 0/1 `f64` boolean placeholder.
-fn select_bool(builder: &mut FunctionBuilder<'_>, condition: Value) -> Value {
-    let one = builder.ins().f64const(1.0);
-    let zero = builder.ins().f64const(0.0);
-    builder.ins().select(condition, one, zero)
-}
-
-fn call_binary_helper(
-    builder: &mut FunctionBuilder<'_>,
-    helper: FuncRef,
-    left: Value,
-    right: Value,
-) -> Value {
-    let call = builder.ins().call(helper, &[left, right]);
-    builder.inst_results(call)[0]
-}
-
-fn call_int_helper(builder: &mut FunctionBuilder<'_>, helper: FuncRef, value: Value) -> Value {
-    let call = builder.ins().call(helper, &[value]);
-    builder.inst_results(call)[0]
-}
-
 /// Lowers a `Native`-classified `Unary` operation to its placeholder result.
+/// Only the stage-A shapes reach this helper: numeric-like operands (all
+/// operators), StringConst/TypeOfTag with `Not`, and Void (a NaN placeholder)
+/// whose result kind is not Heap — the caller gates on the result kind.
 fn lower_unary(
     builder: &mut FunctionBuilder<'_>,
     chunk: &Chunk,
@@ -1142,7 +2010,6 @@ fn lower_unary(
             RegKind::Undefined | RegKind::Null | RegKind::Number | RegKind::Boolean => {
                 let zero = builder.ins().f64const(0.0);
                 let truthy = builder.ins().fcmp(FloatCC::OrderedNotEqual, operand, zero);
-                // `!truthy` is the boolean 0 (false); `!falsy` is 1 (true).
                 let falsy_placeholder = builder.ins().f64const(0.0);
                 let true_placeholder = builder.ins().f64const(1.0);
                 Ok(builder
@@ -1163,12 +2030,12 @@ fn lower_unary(
             // A non-empty `typeof` token string is truthy; the token is never
             // the empty string.
             RegKind::TypeOfTag(_) => Ok(bool_placeholder(builder, false)),
-            RegKind::Unknown => Err(JitCompileError::UnsupportedChunkShape(
+            RegKind::Unknown | RegKind::Heap => Err(JitCompileError::UnsupportedChunkShape(
                 "unknown not operand",
             )),
         },
         UnaryOp::BitNot => {
-            let int = call_int_helper(builder, refs.to_int32, operand);
+            let int = lower_to_int32(builder, refs, operand);
             let inverted = builder.ins().bnot(int);
             Ok(builder.ins().fcvt_from_sint(types::F64, inverted))
         }
@@ -1177,101 +2044,9 @@ fn lower_unary(
     }
 }
 
-/// Emits the ownership-assigning boxing helper call for a `Return` of `kind`,
-/// then `return 0` (success).
-fn emit_boxed_return(
-    builder: &mut FunctionBuilder<'_>,
-    kind: RegKind,
-    value: Option<Value>,
-    out_param: Value,
-    refs: &HelperRefs,
-) {
-    match kind {
-        RegKind::Number => {
-            let operand = value.unwrap_or_else(|| builder.ins().f64const(f64::NAN));
-            builder.ins().call(refs.box_number, &[out_param, operand]);
-        }
-        RegKind::Boolean => {
-            let operand = value.unwrap_or_else(|| builder.ins().f64const(0.0));
-            let flag = builder.ins().fcvt_to_sint_sat(types::I32, operand);
-            builder.ins().call(refs.box_boolean, &[out_param, flag]);
-        }
-        RegKind::Null => {
-            builder.ins().call(refs.box_null, &[out_param]);
-        }
-        RegKind::Undefined => {
-            builder.ins().call(refs.box_undefined, &[out_param]);
-        }
-        // cfg classifies a Return of a non-flushable kind as a deopt point, so
-        // no native Return can observe these kinds.
-        RegKind::Unknown | RegKind::TypeOfTag(_) | RegKind::StringConst(_) => {
-            unreachable!("native Return never has a non-flushable kind")
-        }
-    }
-    let zero = builder.ins().iconst(types::I32, 0);
-    builder.ins().return_(&[zero]);
+/// Converts a compile-time boolean into the 0/1 `f64` placeholder.
+fn bool_placeholder(builder: &mut FunctionBuilder<'_>, value: bool) -> Value {
+    builder.ins().f64const(if value { 1.0 } else { 0.0 })
 }
 
-/// Flushes every register whose static kind is flushable from its CLIF
-/// variable back into the frame's register array before a deopt.
-///
-/// Non-flushable kinds (`Unknown`, `TypeOfTag`, `StringConst`) have no
-/// runtime representation the helper can rebuild; `cfg::analyze` certifies
-/// that none of them is live at a deopt point, so skipping them is sound.
-#[allow(clippy::too_many_arguments)]
-fn emit_flush(
-    builder: &mut FunctionBuilder<'_>,
-    analysis: &Analysis,
-    pc: usize,
-    refs: &HelperRefs,
-    registers_param: Value,
-    pointer_type: types::Type,
-    vars: &[Variable],
-) {
-    for (slot, kind) in analysis.env_at[pc].iter().enumerate() {
-        let Some(tag) = kind.tag_code() else {
-            continue;
-        };
-        let value = builder.use_var(vars[slot]);
-        let slot_value = builder.ins().iconst(pointer_type, slot as i64);
-        let kind_value = builder.ins().iconst(types::I32, i64::from(tag));
-        builder.ins().call(
-            refs.set_register,
-            &[registers_param, slot_value, value, kind_value],
-        );
-    }
-}
-
-/// Emit the helper-call deopt sequence: `jit_deopt(status, resume_pc)` records
-/// the pending deopt in a thread-local and returns `-1`, which is forwarded as
-/// the native function's return value.
-fn emit_deopt_return(
-    builder: &mut FunctionBuilder<'_>,
-    deopt: FuncRef,
-    reason: DeoptReason,
-    resume_pc: i32,
-) {
-    let status = builder
-        .ins()
-        .iconst(types::I32, i64::from(reason.status_code()));
-    let resume = builder.ins().iconst(types::I32, i64::from(resume_pc));
-    let call = builder.ins().call(deopt, &[status, resume]);
-    let result = builder.inst_results(call)[0];
-    builder.ins().return_(&[result]);
-}
-
-/// Convenience: compile a chunk from a program function index.
-pub fn compile_program_chunk(
-    compiler: &mut JitCompiler,
-    program: &std::rc::Rc<baojs_bytecode::Program>,
-    index: u32,
-) -> Result<JitCode, JitCompileError> {
-    let chunk =
-        program
-            .functions
-            .get(index as usize)
-            .ok_or(JitCompileError::UnsupportedChunkShape(
-                "function index out of range",
-            ))?;
-    compiler.compile_chunk(chunk)
-}
+// APPEND-ANCHOR

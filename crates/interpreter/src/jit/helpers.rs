@@ -25,8 +25,18 @@
 //! with a single `Signature`. Returning `i32` lets the JIT branch on
 //! success/failure without touching floating-point state.
 
-use crate::object::PropertyKey;
-use crate::value::Value;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use baojs_bytecode::{BinaryOp, UnaryOp};
+
+use crate::gc;
+use crate::number;
+use crate::object::{
+    JsObject, ObjectKind, ObjectRef, PropertyAttributes, PropertyKey, PrototypeValue, is_length,
+};
+use crate::string::JsString;
+use crate::value::{BindingCell, BindingCellRef, Value};
 use crate::vm::Vm;
 
 /// Status codes returned by entry-check and property helpers.
@@ -238,6 +248,12 @@ pub unsafe extern "C" fn jit_helper_rem(left: f64, right: f64) -> f64 {
 /// @trace REQ-BAOJS-011 same semantics as `power` in `vm.rs`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jit_helper_pow(base: f64, exponent: f64) -> f64 {
+    power_number(base, exponent)
+}
+
+/// JS `**` on two numbers (shared by the SSA helper and the slot-based
+/// `jit_helper_binary` fast path).
+fn power_number(base: f64, exponent: f64) -> f64 {
     if exponent.is_nan() {
         return f64::NAN;
     }
@@ -389,6 +405,1388 @@ pub unsafe extern "C" fn jit_helper_param_number(registers: *const Value, index:
         Value::Number(n) => *n,
         _ => f64::NAN,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stage-B helpers (REQ-BAOJS-011): slot-resident register values, binding
+// cells, upvalues, globals, heap fast paths and calls.
+// ---------------------------------------------------------------------------
+
+/// Reads one register slot as an owned clone (caller guarantees validity).
+unsafe fn slot_clone(registers: *const Value, slot: usize) -> Value {
+    unsafe { (*registers.add(slot)).clone() }
+}
+
+/// Writes one register slot, dropping the previous owned `Value`.
+unsafe fn slot_write(registers: *mut Value, slot: usize, value: Value) {
+    unsafe { *registers.add(slot) = value };
+}
+
+/// Copies `registers[src]` into `registers[dst]` (slot-resident move).
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array large enough for
+/// both indices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_slot_copy(registers: *mut Value, dst: usize, src: usize) {
+    if registers.is_null() {
+        return;
+    }
+    let value = unsafe { slot_clone(registers as *const Value, src) };
+    unsafe { slot_write(registers, dst, value) };
+}
+
+/// Clones `constants[index]` into `registers[dst]`.
+///
+/// # Safety
+///
+/// Both pointers must be valid for the given indices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_set_const(
+    registers: *mut Value,
+    dst: usize,
+    constants: *const Value,
+    index: usize,
+) {
+    if registers.is_null() || constants.is_null() {
+        return;
+    }
+    let value = unsafe { slot_clone(constants, index) };
+    unsafe { slot_write(registers, dst, value) };
+}
+
+/// Returns 1 when the value in `registers[slot]` is truthy, 0 otherwise.
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array containing `slot`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_truthy(registers: *const Value, slot: usize) -> i32 {
+    if registers.is_null() {
+        return 0;
+    }
+    i32::from(unsafe { &*registers.add(slot) }.to_boolean())
+}
+
+/// Clones the return-value register into `out` (ownership write).
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array containing `src`;
+/// `out` must point to uninitialised storage (the driver's
+/// `MaybeUninit<Value>`); the write must not drop whatever was there before.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_return_slot(
+    registers: *const Value,
+    src: usize,
+    out: *mut Value,
+) {
+    if registers.is_null() || out.is_null() {
+        return;
+    }
+    let value = unsafe { slot_clone(registers, src) };
+    // Ownership assignment into uninitialised `out`: `ptr::write` mirrors the
+    // boxing helpers; a plain `*out = value` would drop garbage first.
+    unsafe { std::ptr::write(out, value) };
+}
+
+/// Writes the interned `typeof` token string for `tag` into the slot:
+/// `0` -> "undefined", `1` -> "object", `2` -> "boolean", `3` -> "number".
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array containing `slot`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_set_register_typeof(
+    registers: *mut Value,
+    slot: usize,
+    tag: i32,
+) {
+    if registers.is_null() {
+        return;
+    }
+    let token = match tag {
+        0 => "undefined",
+        1 => "object",
+        2 => "boolean",
+        3 => "number",
+        _ => return,
+    };
+    unsafe { slot_write(registers, slot, Value::String(JsString::from_str(token))) };
+}
+
+/// Writes `Value::Number(value)` into the slot.
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array containing `slot`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_box_slot_number(
+    registers: *mut Value,
+    slot: usize,
+    value: f64,
+) {
+    if registers.is_null() {
+        return;
+    }
+    unsafe { slot_write(registers, slot, Value::Number(value)) };
+}
+
+/// Loads the `index`-th upvalue cell into `registers[dst]`. Out-of-range or
+/// uninitialized (TDZ) cells deopt (`-1`).
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array and `upvalues`
+/// must point to `count` valid cell handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_get_upvalue(
+    registers: *mut Value,
+    dst: usize,
+    upvalues: *const BindingCellRef,
+    count: usize,
+    index: usize,
+) -> i32 {
+    if registers.is_null() || upvalues.is_null() || index >= count {
+        return HelperStatus::Deopt as i32;
+    }
+    let cell = unsafe { &*upvalues.add(index) };
+    let borrowed = cell.borrow();
+    if !borrowed.initialized {
+        return HelperStatus::Deopt as i32;
+    }
+    let value = borrowed.value.clone();
+    drop(borrowed);
+    unsafe { slot_write(registers, dst, value) };
+    HelperStatus::Ok as i32
+}
+
+/// Stores `registers[src]` into the `index`-th upvalue cell. Out-of-range,
+/// uninitialized (TDZ) or immutable cells deopt (`-1`) so the interpreter
+/// applies its strict/sloppy error rules.
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array and `upvalues`
+/// must point to `count` valid cell handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_set_upvalue(
+    registers: *const Value,
+    src: usize,
+    upvalues: *const BindingCellRef,
+    count: usize,
+    index: usize,
+) -> i32 {
+    if registers.is_null() || upvalues.is_null() || index >= count {
+        return HelperStatus::Deopt as i32;
+    }
+    let cell = unsafe { &*upvalues.add(index) };
+    {
+        let borrowed = cell.borrow();
+        if !borrowed.initialized || !borrowed.mutable {
+            return HelperStatus::Deopt as i32;
+        }
+    }
+    let value = unsafe { slot_clone(registers, src) };
+    gc::note_cell_edge(cell, &value);
+    cell.borrow_mut().value = value;
+    HelperStatus::Ok as i32
+}
+
+/// Loads `cells[slot]` into `registers[dst]`. Missing cell, out-of-range slot
+/// or TDZ deopts (`-1`).
+///
+/// # Safety
+///
+/// `registers` and `cells` must be valid for the given indices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_cell_load(
+    registers: *mut Value,
+    cells: *const Option<BindingCellRef>,
+    count: usize,
+    dst: usize,
+    slot: usize,
+) -> i32 {
+    if registers.is_null() || cells.is_null() || slot >= count {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(cell) = (unsafe { &*cells.add(slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let borrowed = cell.borrow();
+    if !borrowed.initialized {
+        return HelperStatus::Deopt as i32;
+    }
+    let value = borrowed.value.clone();
+    drop(borrowed);
+    unsafe { slot_write(registers, dst, value) };
+    HelperStatus::Ok as i32
+}
+
+/// Stores `registers[src]` into `cells[slot]` with the GC write barrier.
+/// Missing cell, out-of-range slot, TDZ or immutable cell deopts (`-1`).
+///
+/// # Safety
+///
+/// `registers` and `cells` must be valid for the given indices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_cell_store(
+    registers: *const Value,
+    cells: *const Option<BindingCellRef>,
+    count: usize,
+    slot: usize,
+    src: usize,
+) -> i32 {
+    if registers.is_null() || cells.is_null() || slot >= count {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(cell) = (unsafe { &*cells.add(slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    {
+        let borrowed = cell.borrow();
+        if !borrowed.initialized || !borrowed.mutable {
+            return HelperStatus::Deopt as i32;
+        }
+    }
+    let value = unsafe { slot_clone(registers, src) };
+    gc::note_cell_edge(cell, &value);
+    cell.borrow_mut().value = value;
+    HelperStatus::Ok as i32
+}
+
+/// Initializes `cells[slot]` with `registers[src]` (`InitReg`). Missing cell,
+/// out-of-range slot or an already initialized cell deopts (`-1`).
+///
+/// # Safety
+///
+/// `registers` and `cells` must be valid for the given indices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_cell_init(
+    registers: *const Value,
+    cells: *const Option<BindingCellRef>,
+    count: usize,
+    slot: usize,
+    src: usize,
+) -> i32 {
+    if registers.is_null() || cells.is_null() || slot >= count {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(cell) = (unsafe { &*cells.add(slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    if cell.borrow().initialized {
+        return HelperStatus::Deopt as i32;
+    }
+    let value = unsafe { slot_clone(registers, src) };
+    gc::note_cell_edge(cell, &value);
+    let mut borrowed = cell.borrow_mut();
+    borrowed.initialized = true;
+    borrowed.value = value;
+    HelperStatus::Ok as i32
+}
+
+/// Reads `cells[slot]` into `*out` when the cell holds a `Value::Number`.
+/// Missing cell, out-of-range slot, TDZ or a non-number deopts (`-1`).
+///
+/// # Safety
+///
+/// `cells` must point to `count` entries and `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_cell_to_number(
+    cells: *const Option<BindingCellRef>,
+    count: usize,
+    slot: usize,
+    out: *mut f64,
+) -> i32 {
+    if cells.is_null() || out.is_null() || slot >= count {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(cell) = (unsafe { &*cells.add(slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let borrowed = cell.borrow();
+    if !borrowed.initialized {
+        return HelperStatus::Deopt as i32;
+    }
+    match &borrowed.value {
+        Value::Number(number) => {
+            unsafe { *out = *number };
+            HelperStatus::Ok as i32
+        }
+        _ => HelperStatus::Deopt as i32,
+    }
+}
+
+/// Reads `registers[slot]` into `*out` when the slot holds a `Value::Number`.
+/// Any other value deopts (`-1`).
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array and `out` must be
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_slot_to_number(
+    registers: *const Value,
+    slot: usize,
+    out: *mut f64,
+) -> i32 {
+    if registers.is_null() || out.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    match unsafe { &*registers.add(slot) } {
+        Value::Number(number) => {
+            unsafe { *out = *number };
+            HelperStatus::Ok as i32
+        }
+        _ => HelperStatus::Deopt as i32,
+    }
+}
+
+/// Re-enters a lexical scope: each listed slot gets a fresh uninitialized
+/// cell (when the slot is a captured cell) or `Value::Undefined` otherwise;
+/// the owning frame's local-initialized flag is cleared through the VM.
+///
+/// # Safety
+///
+/// `vm` must be a valid `Vm` pointer, `registers`, `cells` and `slots` must
+/// be valid for the given counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_reset_lexical(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    cells: *mut Option<BindingCellRef>,
+    cell_count: usize,
+    slots: *const u32,
+    n: usize,
+) -> i32 {
+    if vm.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    if n == 0 {
+        return HelperStatus::Ok as i32;
+    }
+    if slots.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let targets = unsafe { std::slice::from_raw_parts(slots, n) };
+    // Validate up front: a slot without a cell needs a writable register slot.
+    if registers.is_null() {
+        for &slot in targets {
+            let slot = slot as usize;
+            let has_cell =
+                !cells.is_null() && slot < cell_count && unsafe { (&*cells.add(slot)).is_some() };
+            if !has_cell {
+                return HelperStatus::Deopt as i32;
+            }
+        }
+    }
+    for &slot in targets {
+        let slot = slot as usize;
+        let existing = if !cells.is_null() && slot < cell_count {
+            unsafe { (&*cells.add(slot)).clone() }
+        } else {
+            None
+        };
+        if let Some(old) = existing {
+            let mutable = old.borrow().mutable;
+            let fresh: BindingCellRef = Rc::new(RefCell::new(BindingCell {
+                value: Value::Undefined,
+                initialized: false,
+                mutable,
+                lenient_immutable: false,
+            }));
+            gc::register_cell(&fresh);
+            unsafe { *cells.add(slot) = Some(fresh) };
+        } else {
+            unsafe { *registers.add(slot) = Value::Undefined };
+        }
+        let _ = vm.jit_set_local_initialized(slot, false);
+    }
+    HelperStatus::Ok as i32
+}
+
+/// Initializes a non-cell lexical local: copies `registers[src]` into
+/// `registers[slot]` and marks the frame local initialized. Returns `-1`
+/// when the slot is not a frame local or `vm`/`registers` are null.
+///
+/// # Safety
+///
+/// `vm` must be a valid `Vm` pointer and `registers` must point to the
+/// owning frame's register array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_local_init(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    slot: usize,
+    src: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let value = unsafe { (*registers.add(src)).clone() };
+    unsafe { *registers.add(slot) = value };
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if vm.jit_set_local_initialized(slot, true) != 0 {
+        HelperStatus::Deopt as i32
+    } else {
+        HelperStatus::Ok as i32
+    }
+}
+
+/// Marks a non-cell lexical local initialized. Returns `-1` when the slot is
+/// not a frame local or `vm` is null.
+///
+/// # Safety
+///
+/// `vm` must be a valid `Vm` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_local_initialized(
+    vm: *mut std::ffi::c_void,
+    slot: usize,
+) -> i32 {
+    if vm.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if vm.jit_set_local_initialized(slot, true) != 0 {
+        HelperStatus::Deopt as i32
+    } else {
+        HelperStatus::Ok as i32
+    }
+}
+
+/// Writes the `typeof` token string for static tag `tag` (0 undefined,
+/// 1 object, 2 boolean, 3 number) into `out` with an ownership assignment.
+///
+/// # Safety
+///
+/// `out` must point to owned or uninitialised storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_box_typeof(out: *mut Value, tag: i32) {
+    if out.is_null() {
+        return;
+    }
+    let token = match tag {
+        0 => "undefined",
+        1 => "object",
+        2 => "boolean",
+        3 => "number",
+        _ => return,
+    };
+    unsafe { std::ptr::write(out, Value::String(JsString::from_str(token))) };
+}
+
+/// Reads `registers[slot]` as an `f64` placeholder for the static kind
+/// `kind` (0 undefined → NaN, 1 null → 0.0, 2 number, 3 boolean → 0/1).
+/// A kind/value mismatch fails closed (`-1`).
+///
+/// # Safety
+///
+/// `registers` must point to initialised `Value`s and `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_slot_to_f64(
+    registers: *const Value,
+    slot: usize,
+    kind: i32,
+    out: *mut f64,
+) -> i32 {
+    if registers.is_null() || out.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let value = match kind {
+        0 => match unsafe { &*registers.add(slot) } {
+            Value::Undefined => f64::NAN,
+            _ => return HelperStatus::Deopt as i32,
+        },
+        1 => match unsafe { &*registers.add(slot) } {
+            Value::Null => 0.0,
+            _ => return HelperStatus::Deopt as i32,
+        },
+        2 => match unsafe { &*registers.add(slot) } {
+            Value::Number(number) => *number,
+            _ => return HelperStatus::Deopt as i32,
+        },
+        3 => match unsafe { &*registers.add(slot) } {
+            Value::Boolean(flag) => {
+                if *flag {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => return HelperStatus::Deopt as i32,
+        },
+        _ => return HelperStatus::Deopt as i32,
+    };
+    unsafe { *out = value };
+    HelperStatus::Ok as i32
+}
+
+/// Fast `[[Get]]` walk for an ordinary receiver: own data property and
+/// prototype-chain data properties on ordinary objects (arrays/shapes via
+/// `JsObject::get`); any accessor, collection, proxy, primitive or function
+/// prototype along the chain returns `None` (deopt).
+///
+/// `Ok(Value::Undefined)` is a miss reaching the end of the chain from an
+/// object receiver; a function receiver miss deopts (`None`).
+fn fast_get_property(start: &Value, key: &PropertyKey) -> Option<Value> {
+    const MAX_PROTOTYPE_DEPTH: usize = 100;
+    let start_is_object = matches!(start, Value::Object(_));
+    let mut current = start.clone();
+    let mut depth = 0usize;
+    loop {
+        let next: Option<PrototypeValue> = match &current {
+            Value::Object(object) => {
+                let borrowed = object.borrow();
+                if borrowed.collection.is_some() || borrowed.accessors.contains_key(key) {
+                    return None;
+                }
+                if let Some(value) = borrowed.get(key) {
+                    return Some(value);
+                }
+                borrowed.prototype.clone()
+            }
+            Value::Function(function) => {
+                if function.accessors.borrow().contains_key(key) {
+                    return None;
+                }
+                if let Some(value) = function.properties.borrow().get(key).cloned() {
+                    return Some(value);
+                }
+                function.proto.borrow().clone()
+            }
+            _ => return None,
+        };
+        match next {
+            None => {
+                return if start_is_object {
+                    Some(Value::Undefined)
+                } else {
+                    None
+                };
+            }
+            Some(PrototypeValue::Object(object)) => current = Value::Object(object),
+            Some(PrototypeValue::Function(_)) => return None,
+        }
+        depth += 1;
+        if depth > MAX_PROTOTYPE_DEPTH {
+            return None;
+        }
+    }
+}
+
+/// Checks the prototype chain of `object` for a `key` write: an accessor or a
+/// non-writable data property on the chain blocks the fast path.
+fn prototype_chain_allows_write(object: &ObjectRef, key: &PropertyKey) -> bool {
+    const MAX_PROTOTYPE_DEPTH: usize = 100;
+    let mut next = object.borrow().prototype.clone();
+    let mut depth = 0usize;
+    while let Some(prototype) = next {
+        match prototype {
+            PrototypeValue::Object(proto) => {
+                let borrowed = proto.borrow();
+                if borrowed.collection.is_some() || borrowed.accessors.contains_key(key) {
+                    return false;
+                }
+                if borrowed.has(key) {
+                    return !borrowed
+                        .attributes
+                        .get(key)
+                        .is_some_and(|attributes| !attributes.writable);
+                }
+                next = borrowed.prototype.clone();
+            }
+            PrototypeValue::Function(_) => return false,
+        }
+        depth += 1;
+        if depth > MAX_PROTOTYPE_DEPTH {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads a constant string at `constants[name_idx]`.
+unsafe fn constant_name(constants: *const Value, name_idx: usize) -> Option<JsString> {
+    match unsafe { &*constants.add(name_idx) } {
+        Value::String(name) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// Resolves a global binding into `registers[dst]` (`GetGlobal`). A missing
+/// binding returns `-1` so the interpreter raises the ReferenceError.
+///
+/// # Safety
+///
+/// `vm` must be null or a valid `Vm` pointer; pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_get_global(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    constants: *const Value,
+    name_idx: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    match vm.jit_lookup_global(&name) {
+        Some(value) => {
+            unsafe { slot_write(registers, dst, value) };
+            HelperStatus::Ok as i32
+        }
+        None => HelperStatus::Deopt as i32,
+    }
+}
+
+/// Resolves a global binding into `registers[dst]`, yielding `undefined` on a
+/// miss (`GetGlobalOrUndefined`).
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_global`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_get_global_or_undefined(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    constants: *const Value,
+    name_idx: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let value = vm.jit_lookup_global_or_undefined(&name);
+    unsafe { slot_write(registers, dst, value) };
+    HelperStatus::Ok as i32
+}
+
+/// Resolves the `typeof` token of a global binding into `registers[dst]`
+/// (`TypeOfGlobal`).
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_global`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_typeof_global(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    constants: *const Value,
+    name_idx: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let value = vm.jit_typeof_global(&name);
+    unsafe { slot_write(registers, dst, value) };
+    HelperStatus::Ok as i32
+}
+
+/// Creates the closure for `function_index` of the current frame's program
+/// (`MakeFunction`).
+///
+/// # Safety
+///
+/// `vm` must be a valid `Vm` pointer and `registers` a valid register array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_make_function(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    function_index: u32,
+) -> i32 {
+    if vm.is_null() || registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let mut out = Value::Undefined;
+    let status = vm.jit_make_function(function_index, &mut out);
+    if status == 0 {
+        unsafe { slot_write(registers, dst, out) };
+    }
+    status
+}
+
+/// Creates a fresh ordinary object with the realm's `Object.prototype`
+/// (`NewObject`), mirroring the interpreter arm (including the GC trigger).
+///
+/// # Safety
+///
+/// `vm` must be a valid `Vm` pointer and `registers` a valid register array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_new_object(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    vm.maybe_collect_garbage();
+    let prototype = vm.realm_object_prototype();
+    let object = JsObject::new_with_prototype(Some(prototype));
+    gc::register_object(&object);
+    unsafe { slot_write(registers, dst, Value::Object(object)) };
+    HelperStatus::Ok as i32
+}
+
+/// Creates a fresh array of `length` holes with the realm's
+/// `Array.prototype` (`NewArray`), mirroring the interpreter arm. A length
+/// beyond capacity returns `-1` (the interpreter raises the RangeError).
+///
+/// # Safety
+///
+/// Same as [`jit_helper_new_object`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_new_array(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    length: u32,
+) -> i32 {
+    if vm.is_null() || registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    vm.maybe_collect_garbage();
+    let object = match JsObject::try_new_array(length) {
+        Ok(object) => object,
+        Err(_) => return HelperStatus::Deopt as i32,
+    };
+    let prototype = vm.realm_array_prototype();
+    JsObject::assign_prototype(&object, Some(PrototypeValue::Object(prototype)));
+    gc::register_object(&object);
+    unsafe { slot_write(registers, dst, Value::Object(object)) };
+    HelperStatus::Ok as i32
+}
+
+/// Fast named-property read (`GetProp`): own/prototype-chain data properties
+/// on ordinary objects and arrays. Accessors, proxies, collections, primitive
+/// and nullish receivers deopt (`-1`).
+///
+/// # Safety
+///
+/// `vm` must be a valid `Vm` pointer and pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_get_prop(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    object_slot: usize,
+    constants: *const Value,
+    name_idx: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let key = PropertyKey::from_string(&name);
+    let obj_val = unsafe { slot_clone(registers as *const Value, object_slot) };
+    match fast_get_property(&obj_val, &key) {
+        Some(value) => {
+            unsafe { slot_write(registers, dst, value) };
+            HelperStatus::Ok as i32
+        }
+        None => HelperStatus::Deopt as i32,
+    }
+}
+
+/// Fast named-property write (`SetProp`): own writable data property on an
+/// extensible ordinary object with no accessor or read-only data property on
+/// the prototype chain. Anything else deopts (`-1`) before any side effect.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_set_prop(
+    vm: *mut std::ffi::c_void,
+    registers: *const Value,
+    object_slot: usize,
+    constants: *const Value,
+    name_idx: usize,
+    src_slot: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let key = PropertyKey::from_string(&name);
+    let obj_val = unsafe { slot_clone(registers, object_slot) };
+    let object = match &obj_val {
+        Value::Object(object) => object.clone(),
+        _ => return HelperStatus::Deopt as i32,
+    };
+    {
+        let borrowed = object.borrow();
+        if borrowed.collection.is_some()
+            || !matches!(borrowed.kind, ObjectKind::Ordinary)
+            || !borrowed.extensible
+            || borrowed.accessors.contains_key(&key)
+            || borrowed
+                .attributes
+                .get(&key)
+                .is_some_and(|attributes| !attributes.writable)
+        {
+            return HelperStatus::Deopt as i32;
+        }
+    }
+    if !prototype_chain_allows_write(&object, &key) {
+        return HelperStatus::Deopt as i32;
+    }
+    let value = unsafe { slot_clone(registers, src_slot) };
+    gc::note_edge(&obj_val, &value);
+    match object.borrow_mut().set(key, value) {
+        Ok(()) => HelperStatus::Ok as i32,
+        Err(_) => HelperStatus::Deopt as i32,
+    }
+}
+
+/// Fast own data-property definition (`DefineProp`): a plain extensible
+/// object with no accessor and no non-configurable/non-writable existing
+/// property gets `{writable:true, enumerable:true, configurable:true}`.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_define_prop(
+    vm: *mut std::ffi::c_void,
+    registers: *const Value,
+    object_slot: usize,
+    constants: *const Value,
+    name_idx: usize,
+    src_slot: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let key = PropertyKey::from_string(&name);
+    let obj_val = unsafe { slot_clone(registers, object_slot) };
+    let object = match &obj_val {
+        Value::Object(object) => object.clone(),
+        _ => return HelperStatus::Deopt as i32,
+    };
+    {
+        let borrowed = object.borrow();
+        if borrowed.collection.is_some()
+            || !matches!(borrowed.kind, ObjectKind::Ordinary)
+            || borrowed.accessors.contains_key(&key)
+            || (!borrowed.extensible && !borrowed.has(&key))
+            || borrowed
+                .attributes
+                .get(&key)
+                .is_some_and(|attributes| !attributes.writable || !attributes.configurable)
+        {
+            return HelperStatus::Deopt as i32;
+        }
+    }
+    let value = unsafe { slot_clone(registers, src_slot) };
+    gc::note_edge(&obj_val, &value);
+    let mut borrowed = object.borrow_mut();
+    let existed = borrowed.properties.contains_key(&key);
+    if !existed {
+        borrowed.property_order.push(key.clone());
+    }
+    borrowed.properties.insert(key.clone(), value);
+    borrowed
+        .attributes
+        .insert(key, PropertyAttributes::ordinary());
+    HelperStatus::Ok as i32
+}
+
+/// Fast element read (`GetElem`): array index (Number or canonical String
+/// key) in bounds, array `length`, or the ordinary chain walk for other keys
+/// and ordinary objects. Holes, out-of-bounds indices and accessors deopt.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_get_elem(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    object_slot: usize,
+    key_slot: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let key_value = unsafe { slot_clone(registers as *const Value, key_slot) };
+    let key = match key_from_value(&key_value) {
+        Some(key) => key,
+        None => return HelperStatus::Deopt as i32,
+    };
+    let obj_val = unsafe { slot_clone(registers as *const Value, object_slot) };
+    let object = match &obj_val {
+        Value::Object(object) => object.clone(),
+        _ => return HelperStatus::Deopt as i32,
+    };
+    match &key {
+        PropertyKey::Index(index) => {
+            let borrowed = object.borrow();
+            if borrowed.collection.is_some() || borrowed.accessors.contains_key(&key) {
+                return HelperStatus::Deopt as i32;
+            }
+            if let ObjectKind::Array(elements) = &borrowed.kind {
+                let value = match elements.get(*index as usize) {
+                    Some(Some(value)) => value.clone(),
+                    _ => return HelperStatus::Deopt as i32,
+                };
+                drop(borrowed);
+                unsafe { slot_write(registers, dst, value) };
+                return HelperStatus::Ok as i32;
+            }
+        }
+        PropertyKey::Name(name) if is_length(name) => {
+            let borrowed = object.borrow();
+            if borrowed.collection.is_some() || borrowed.accessors.contains_key(&key) {
+                return HelperStatus::Deopt as i32;
+            }
+            if let ObjectKind::Array(elements) = &borrowed.kind {
+                let length = elements.len() as f64;
+                drop(borrowed);
+                unsafe { slot_write(registers, dst, Value::Number(length)) };
+                return HelperStatus::Ok as i32;
+            }
+        }
+        _ => {}
+    }
+    match fast_get_property(&obj_val, &key) {
+        Some(value) => {
+            unsafe { slot_write(registers, dst, value) };
+            HelperStatus::Ok as i32
+        }
+        None => HelperStatus::Deopt as i32,
+    }
+}
+
+/// Fast element write (`SetElem`): array index growth within capacity on an
+/// extensible array with no accessor or read-only element on the chain.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_set_elem(
+    vm: *mut std::ffi::c_void,
+    registers: *const Value,
+    object_slot: usize,
+    key_slot: usize,
+    src_slot: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let key_value = unsafe { slot_clone(registers, key_slot) };
+    let index = match &key_value {
+        Value::Number(number) => {
+            if number.is_finite()
+                && *number >= 0.0
+                && number.fract() == 0.0
+                && *number < 1_000_000.0
+            {
+                *number as u32
+            } else {
+                return HelperStatus::Deopt as i32;
+            }
+        }
+        Value::String(text) => match PropertyKey::from_string(text) {
+            PropertyKey::Index(index) if index < 1_000_000 => index,
+            _ => return HelperStatus::Deopt as i32,
+        },
+        _ => return HelperStatus::Deopt as i32,
+    };
+    let key = PropertyKey::Index(index);
+    let obj_val = unsafe { slot_clone(registers, object_slot) };
+    let object = match &obj_val {
+        Value::Object(object) => object.clone(),
+        _ => return HelperStatus::Deopt as i32,
+    };
+    {
+        let borrowed = object.borrow();
+        if borrowed.collection.is_some()
+            || borrowed.accessors.contains_key(&key)
+            || borrowed
+                .attributes
+                .get(&key)
+                .is_some_and(|attributes| !attributes.writable)
+        {
+            return HelperStatus::Deopt as i32;
+        }
+        let ObjectKind::Array(elements) = &borrowed.kind else {
+            return HelperStatus::Deopt as i32;
+        };
+        if !borrowed.extensible && index as usize >= elements.len() {
+            return HelperStatus::Deopt as i32;
+        }
+    }
+    if !prototype_chain_allows_write(&object, &key) {
+        return HelperStatus::Deopt as i32;
+    }
+    let value = unsafe { slot_clone(registers, src_slot) };
+    gc::note_edge(&obj_val, &value);
+    let mut borrowed = object.borrow_mut();
+    if let ObjectKind::Array(elements) = &mut borrowed.kind {
+        let index = index as usize;
+        if elements.len() < index + 1 {
+            elements.resize(index + 1, None);
+        }
+        elements[index] = Some(value);
+    }
+    HelperStatus::Ok as i32
+}
+
+/// `ToPropertyKey` fast path: integer Number `0..=u32::MAX` becomes its
+/// canonical decimal String (`-0` -> `"0"`), String clones; anything else
+/// deopts (`-1`).
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_to_property_key(
+    registers: *mut Value,
+    dst: usize,
+    src_slot: usize,
+) -> i32 {
+    if registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let result = match unsafe { &*registers.add(src_slot) } {
+        Value::Number(number) => {
+            if !number.is_finite()
+                || *number < 0.0
+                || number.fract() != 0.0
+                || *number > 4_294_967_295.0
+            {
+                return HelperStatus::Deopt as i32;
+            }
+            Value::String(JsString::from_str(&(*number as u64).to_string()))
+        }
+        Value::String(text) => Value::String(text.clone()),
+        _ => return HelperStatus::Deopt as i32,
+    };
+    unsafe { slot_write(registers, dst, result) };
+    HelperStatus::Ok as i32
+}
+
+/// `+` fast path: String+String rope concat, Number+Number f64 add; anything
+/// else deopts (`-1`).
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_add(
+    registers: *mut Value,
+    dst: usize,
+    lhs_slot: usize,
+    rhs_slot: usize,
+) -> i32 {
+    if registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let result = {
+        let left = unsafe { &*registers.add(lhs_slot) };
+        let right = unsafe { &*registers.add(rhs_slot) };
+        match (left, right) {
+            (Value::String(a), Value::String(b)) => Value::String(a.concat(b)),
+            (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
+            _ => return HelperStatus::Deopt as i32,
+        }
+    };
+    unsafe { slot_write(registers, dst, result) };
+    HelperStatus::Ok as i32
+}
+
+/// Computes a binary operator over two slot values without side effects.
+/// Returns `None` when the operand pair is outside the fast path.
+fn binary_fast_result(op: BinaryOp, left: &Value, right: &Value) -> Option<Value> {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => {
+            let (a, b) = (*a, *b);
+            Some(match op {
+                BinaryOp::Add => Value::Number(a + b),
+                BinaryOp::Sub => Value::Number(a - b),
+                BinaryOp::Mul => Value::Number(a * b),
+                BinaryOp::Div => Value::Number(a / b),
+                BinaryOp::Rem => Value::Number(a % b),
+                BinaryOp::Pow => Value::Number(power_number(a, b)),
+                BinaryOp::BitAnd => {
+                    Value::Number(f64::from(number::to_int32(a) & number::to_int32(b)))
+                }
+                BinaryOp::BitOr => {
+                    Value::Number(f64::from(number::to_int32(a) | number::to_int32(b)))
+                }
+                BinaryOp::BitXor => {
+                    Value::Number(f64::from(number::to_int32(a) ^ number::to_int32(b)))
+                }
+                BinaryOp::Shl => {
+                    let value = number::to_int32(a);
+                    let shift = number::to_uint32(b) & 31;
+                    Value::Number(f64::from(value.wrapping_shl(shift)))
+                }
+                BinaryOp::Shr => {
+                    let value = number::to_int32(a);
+                    let shift = number::to_uint32(b) & 31;
+                    Value::Number(f64::from(value.wrapping_shr(shift)))
+                }
+                BinaryOp::UShr => {
+                    let value = number::to_uint32(a);
+                    let shift = number::to_uint32(b) & 31;
+                    Value::Number(f64::from(value >> shift))
+                }
+                BinaryOp::StrictEq | BinaryOp::Equal => Value::Boolean(a == b),
+                BinaryOp::StrictNe | BinaryOp::NotEqual => Value::Boolean(a != b),
+                BinaryOp::Less => Value::Boolean(a < b),
+                BinaryOp::LessEq => Value::Boolean(a <= b),
+                BinaryOp::Greater => Value::Boolean(a > b),
+                BinaryOp::GreaterEq => Value::Boolean(a >= b),
+            })
+        }
+        (Value::String(a), Value::String(b)) => Some(match op {
+            BinaryOp::Add => Value::String(a.concat(b)),
+            BinaryOp::StrictEq => Value::Boolean(a == b),
+            BinaryOp::StrictNe => Value::Boolean(a != b),
+            BinaryOp::Less => Value::Boolean(a.as_utf16() < b.as_utf16()),
+            BinaryOp::LessEq => Value::Boolean(a.as_utf16() <= b.as_utf16()),
+            BinaryOp::Greater => Value::Boolean(a.as_utf16() > b.as_utf16()),
+            BinaryOp::GreaterEq => Value::Boolean(a.as_utf16() >= b.as_utf16()),
+            _ => return None,
+        }),
+        (Value::Number(_), Value::String(_)) | (Value::String(_), Value::Number(_)) => match op {
+            BinaryOp::StrictEq => Some(Value::Boolean(false)),
+            BinaryOp::StrictNe => Some(Value::Boolean(true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Binary operator fast path over two slot operands: Number/Number for all
+/// operators and String/String for `+` and comparisons. Anything requiring
+/// user code deopts (`-1`) before any side effect.
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_binary(
+    registers: *mut Value,
+    dst: usize,
+    op: i32,
+    lhs_slot: usize,
+    rhs_slot: usize,
+) -> i32 {
+    if registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let op = match u8::try_from(op)
+        .ok()
+        .and_then(|tag| BinaryOp::try_from(tag).ok())
+    {
+        Some(op) => op,
+        None => return HelperStatus::Deopt as i32,
+    };
+    let result = {
+        let left = unsafe { &*registers.add(lhs_slot) };
+        let right = unsafe { &*registers.add(rhs_slot) };
+        binary_fast_result(op, left, right)
+    };
+    match result {
+        Some(value) => {
+            unsafe { slot_write(registers, dst, value) };
+            HelperStatus::Ok as i32
+        }
+        None => HelperStatus::Deopt as i32,
+    }
+}
+
+/// Unary operator fast path for Number/Boolean/Undefined/Null (all operators)
+/// and String (`!`, `typeof`, `void`); anything else deopts (`-1`).
+///
+/// # Safety
+///
+/// `registers` must point to an initialised register array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_unary(
+    registers: *mut Value,
+    dst: usize,
+    op: i32,
+    src_slot: usize,
+) -> i32 {
+    if registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let op = match u8::try_from(op)
+        .ok()
+        .and_then(|tag| UnaryOp::try_from(tag).ok())
+    {
+        Some(op) => op,
+        None => return HelperStatus::Deopt as i32,
+    };
+    let result = {
+        let value = unsafe { &*registers.add(src_slot) };
+        match value {
+            Value::Number(number) => match op {
+                UnaryOp::Plus => Value::Number(*number),
+                UnaryOp::Minus => Value::Number(-*number),
+                UnaryOp::Not => Value::Boolean(!value.to_boolean()),
+                UnaryOp::BitNot => Value::Number(f64::from(!number::to_int32(*number))),
+                UnaryOp::TypeOf => Value::String(JsString::from_str("number")),
+                UnaryOp::Void => Value::Undefined,
+            },
+            Value::Boolean(flag) => match op {
+                UnaryOp::Plus => Value::Number(if *flag { 1.0 } else { 0.0 }),
+                UnaryOp::Minus => Value::Number(if *flag { -1.0 } else { -0.0 }),
+                UnaryOp::Not => Value::Boolean(!*flag),
+                UnaryOp::BitNot => {
+                    let number = if *flag { 1.0 } else { 0.0 };
+                    Value::Number(f64::from(!number::to_int32(number)))
+                }
+                UnaryOp::TypeOf => Value::String(JsString::from_str("boolean")),
+                UnaryOp::Void => Value::Undefined,
+            },
+            Value::Undefined => match op {
+                UnaryOp::Plus | UnaryOp::Minus => Value::Number(f64::NAN),
+                UnaryOp::Not => Value::Boolean(true),
+                UnaryOp::BitNot => Value::Number(f64::from(!number::to_int32(f64::NAN))),
+                UnaryOp::TypeOf => Value::String(JsString::from_str("undefined")),
+                UnaryOp::Void => Value::Undefined,
+            },
+            Value::Null => match op {
+                UnaryOp::Plus => Value::Number(0.0),
+                UnaryOp::Minus => Value::Number(-0.0),
+                UnaryOp::Not => Value::Boolean(true),
+                UnaryOp::BitNot => Value::Number(f64::from(!number::to_int32(0.0))),
+                UnaryOp::TypeOf => Value::String(JsString::from_str("object")),
+                UnaryOp::Void => Value::Undefined,
+            },
+            Value::String(text) => match op {
+                UnaryOp::Not => Value::Boolean(text.is_empty()),
+                UnaryOp::TypeOf => Value::String(JsString::from_str("string")),
+                UnaryOp::Void => Value::Undefined,
+                _ => return HelperStatus::Deopt as i32,
+            },
+            _ => return HelperStatus::Deopt as i32,
+        }
+    };
+    unsafe { slot_write(registers, dst, result) };
+    HelperStatus::Ok as i32
+}
+
+/// Reads `n_args` slot indices from `args_ptr` into owned argument values.
+unsafe fn read_call_args(
+    registers: *const Value,
+    args_ptr: *const u32,
+    n_args: usize,
+) -> Option<Vec<Value>> {
+    if n_args == 0 {
+        return Some(Vec::new());
+    }
+    if args_ptr.is_null() {
+        return None;
+    }
+    let slots = unsafe { std::slice::from_raw_parts(args_ptr, n_args) };
+    let mut args = Vec::with_capacity(n_args);
+    for &slot in slots {
+        args.push(unsafe { slot_clone(registers, slot as usize) });
+    }
+    Some(args)
+}
+
+/// Native call fast path (`Call`): reads the callee and arguments from their
+/// slots and delegates to `Vm::jit_fast_call` (`0` ok, `-1` deopt before any
+/// side effect, `-2` pending exception stored).
+///
+/// # Safety
+///
+/// `vm` must be a valid `Vm` pointer and pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_call(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    function_slot: usize,
+    n_args: usize,
+    args_ptr: *const u32,
+) -> i32 {
+    if vm.is_null() || registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(args) = (unsafe { read_call_args(registers as *const Value, args_ptr, n_args) })
+    else {
+        return HelperStatus::Deopt as i32;
+    };
+    let callee = unsafe { slot_clone(registers as *const Value, function_slot) };
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let mut out = Value::Undefined;
+    let status = vm.jit_fast_call(&callee, None, &args, &mut out);
+    if status == 0 {
+        unsafe { slot_write(registers, dst, out) };
+    }
+    status
+}
+
+/// Native method call fast path (`CallMethod`): same as [`jit_helper_call`]
+/// with `registers[this_slot]` as the receiver.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_call`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_call_method(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    function_slot: usize,
+    this_slot: usize,
+    n_args: usize,
+    args_ptr: *const u32,
+) -> i32 {
+    if vm.is_null() || registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(args) = (unsafe { read_call_args(registers as *const Value, args_ptr, n_args) })
+    else {
+        return HelperStatus::Deopt as i32;
+    };
+    let callee = unsafe { slot_clone(registers as *const Value, function_slot) };
+    let receiver = unsafe { slot_clone(registers as *const Value, this_slot) };
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let mut out = Value::Undefined;
+    let status = vm.jit_fast_call(&callee, Some(&receiver), &args, &mut out);
+    if status == 0 {
+        unsafe { slot_write(registers, dst, out) };
+    }
+    status
 }
 
 #[cfg(test)]
@@ -609,5 +2007,658 @@ mod tests {
         let frame = [Value::Number(4.5), Value::Undefined];
         assert_eq!(unsafe { jit_helper_param_number(frame.as_ptr(), 0) }, 4.5);
         assert!(unsafe { jit_helper_param_number(frame.as_ptr(), 1) }.is_nan());
+    }
+
+    fn cell(value: Value, initialized: bool, mutable: bool) -> BindingCellRef {
+        Rc::new(RefCell::new(BindingCell {
+            value,
+            initialized,
+            mutable,
+            lenient_immutable: false,
+        }))
+    }
+
+    #[test]
+    fn slot_copy_and_set_const_clone_values() {
+        let constants = [
+            Value::String(JsString::from_str("hello")),
+            Value::Number(7.0),
+        ];
+        let mut frame = vec![Value::Number(1.0), Value::Undefined, Value::Undefined];
+        unsafe { jit_helper_slot_copy(frame.as_mut_ptr(), 1, 0) };
+        assert!(matches!(frame[1], Value::Number(n) if n == 1.0));
+        unsafe { jit_helper_slot_copy(std::ptr::null_mut(), 0, 0) };
+        unsafe { jit_helper_set_const(frame.as_mut_ptr(), 2, constants.as_ptr(), 0) };
+        assert!(
+            matches!(&frame[2], Value::String(s) if s.to_lossy_string() == "hello"),
+            "expected constant string clone, got {:?}",
+            frame[2]
+        );
+        unsafe { jit_helper_set_const(frame.as_mut_ptr(), 2, std::ptr::null(), 0) };
+        unsafe { jit_helper_set_const(std::ptr::null_mut(), 2, constants.as_ptr(), 0) };
+    }
+
+    #[test]
+    fn truthy_and_return_slot_read_slots() {
+        let frame = [
+            Value::Number(0.0),
+            Value::Number(2.0),
+            Value::String(JsString::from_str("")),
+            Value::String(JsString::from_str("x")),
+            Value::Null,
+        ];
+        assert_eq!(unsafe { jit_helper_truthy(frame.as_ptr(), 0) }, 0);
+        assert_eq!(unsafe { jit_helper_truthy(frame.as_ptr(), 1) }, 1);
+        assert_eq!(unsafe { jit_helper_truthy(frame.as_ptr(), 2) }, 0);
+        assert_eq!(unsafe { jit_helper_truthy(frame.as_ptr(), 3) }, 1);
+        assert_eq!(unsafe { jit_helper_truthy(frame.as_ptr(), 4) }, 0);
+        assert_eq!(unsafe { jit_helper_truthy(std::ptr::null(), 0) }, 0);
+
+        let mut out = Value::Undefined;
+        unsafe { jit_helper_return_slot(frame.as_ptr(), 3, &mut out) };
+        assert!(matches!(&out, Value::String(s) if s.to_lossy_string() == "x"));
+        unsafe { jit_helper_return_slot(std::ptr::null(), 0, &mut out) };
+        unsafe { jit_helper_return_slot(frame.as_ptr(), 0, std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn set_register_typeof_writes_tokens() {
+        let mut frame = vec![Value::Undefined; 4];
+        let expected = ["undefined", "object", "boolean", "number"];
+        for (tag, token) in expected.iter().enumerate() {
+            unsafe { jit_helper_set_register_typeof(frame.as_mut_ptr(), tag, tag as i32) };
+            assert!(
+                matches!(&frame[tag], Value::String(s) if s.to_lossy_string() == *token),
+                "tag {tag} produced {:?}",
+                frame[tag]
+            );
+        }
+        let before = format!("{:?}", frame[0]);
+        unsafe { jit_helper_set_register_typeof(frame.as_mut_ptr(), 0, 9) };
+        assert_eq!(format!("{:?}", frame[0]), before);
+        unsafe { jit_helper_set_register_typeof(std::ptr::null_mut(), 0, 0) };
+    }
+
+    #[test]
+    fn box_slot_number_writes_number_value() {
+        let mut frame = vec![Value::Undefined; 2];
+        unsafe { jit_helper_box_slot_number(frame.as_mut_ptr(), 1, 2.5) };
+        assert!(matches!(frame[1], Value::Number(n) if n == 2.5));
+        unsafe { jit_helper_box_slot_number(std::ptr::null_mut(), 1, 2.5) };
+    }
+
+    #[test]
+    fn get_upvalue_reads_initialized_cells_and_deopts_tdz() {
+        let upvalues = [
+            cell(Value::Number(3.0), true, true),
+            cell(Value::Undefined, false, true),
+        ];
+        let mut frame = vec![Value::Undefined; 2];
+        let status = unsafe {
+            jit_helper_get_upvalue(frame.as_mut_ptr(), 0, upvalues.as_ptr(), upvalues.len(), 0)
+        };
+        assert_eq!(status, HelperStatus::Ok as i32);
+        assert!(matches!(frame[0], Value::Number(n) if n == 3.0));
+
+        let status = unsafe {
+            jit_helper_get_upvalue(frame.as_mut_ptr(), 1, upvalues.as_ptr(), upvalues.len(), 1)
+        };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+        assert!(matches!(frame[1], Value::Undefined));
+
+        let status = unsafe {
+            jit_helper_get_upvalue(frame.as_mut_ptr(), 0, upvalues.as_ptr(), upvalues.len(), 2)
+        };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+        let status =
+            unsafe { jit_helper_get_upvalue(frame.as_mut_ptr(), 0, std::ptr::null(), 0, 0) };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+    }
+
+    #[test]
+    fn set_upvalue_writes_mutable_cells_and_deopts_immutable_or_tdz() {
+        let upvalues = [
+            cell(Value::Number(1.0), true, true),
+            cell(Value::Number(1.0), true, false),
+            cell(Value::Number(1.0), false, true),
+        ];
+        let frame = [Value::Number(9.0)];
+        let status = unsafe {
+            jit_helper_set_upvalue(frame.as_ptr(), 0, upvalues.as_ptr(), upvalues.len(), 0)
+        };
+        assert_eq!(status, HelperStatus::Ok as i32);
+        {
+            let borrowed = upvalues[0].borrow();
+            assert!(matches!(&borrowed.value, Value::Number(n) if *n == 9.0));
+        }
+
+        let status = unsafe {
+            jit_helper_set_upvalue(frame.as_ptr(), 0, upvalues.as_ptr(), upvalues.len(), 1)
+        };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+        {
+            let borrowed = upvalues[1].borrow();
+            assert!(matches!(&borrowed.value, Value::Number(n) if *n == 1.0));
+        }
+
+        let status = unsafe {
+            jit_helper_set_upvalue(frame.as_ptr(), 0, upvalues.as_ptr(), upvalues.len(), 2)
+        };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+        let status = unsafe {
+            jit_helper_set_upvalue(frame.as_ptr(), 0, upvalues.as_ptr(), upvalues.len(), 3)
+        };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+        let status = unsafe { jit_helper_set_upvalue(frame.as_ptr(), 0, std::ptr::null(), 0, 0) };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+    }
+
+    #[test]
+    fn cell_load_store_and_init_follow_binding_rules() {
+        let cells: [Option<BindingCellRef>; 4] = [
+            Some(cell(Value::Number(5.0), true, true)),
+            Some(cell(Value::Number(6.0), true, false)),
+            Some(cell(Value::Undefined, false, true)),
+            None,
+        ];
+        let mut frame = vec![Value::Number(42.0), Value::Undefined];
+        let count = cells.len();
+
+        let status =
+            unsafe { jit_helper_cell_load(frame.as_mut_ptr(), cells.as_ptr(), count, 1, 0) };
+        assert_eq!(status, HelperStatus::Ok as i32);
+        assert!(matches!(frame[1], Value::Number(n) if n == 5.0));
+
+        let mut out = f64::NAN;
+        let status = unsafe { jit_helper_cell_to_number(cells.as_ptr(), count, 0, &mut out) };
+        assert_eq!(status, HelperStatus::Ok as i32);
+        assert_eq!(out, 5.0);
+
+        // TDZ cell and missing cell deopt the load.
+        for slot in [2usize, 3, 4] {
+            let status =
+                unsafe { jit_helper_cell_load(frame.as_mut_ptr(), cells.as_ptr(), count, 1, slot) };
+            assert_eq!(status, HelperStatus::Deopt as i32, "slot {slot}");
+        }
+
+        // Store: mutable ok, immutable/TDZ/missing deopt.
+        let status = unsafe { jit_helper_cell_store(frame.as_ptr(), cells.as_ptr(), count, 0, 0) };
+        assert_eq!(status, HelperStatus::Ok as i32);
+        {
+            let borrowed = cells[0].as_ref().unwrap().borrow();
+            assert!(matches!(&borrowed.value, Value::Number(n) if *n == 42.0));
+        }
+        for slot in [1usize, 2, 3, 4] {
+            let status =
+                unsafe { jit_helper_cell_store(frame.as_ptr(), cells.as_ptr(), count, slot, 0) };
+            assert_eq!(status, HelperStatus::Deopt as i32, "store slot {slot}");
+        }
+
+        // Init: TDZ ok, already initialized deopts.
+        let status = unsafe { jit_helper_cell_init(frame.as_ptr(), cells.as_ptr(), count, 2, 0) };
+        assert_eq!(status, HelperStatus::Ok as i32);
+        let cell2 = cells[2].as_ref().unwrap();
+        {
+            let borrowed = cell2.borrow();
+            assert!(borrowed.initialized);
+            assert!(matches!(&borrowed.value, Value::Number(n) if *n == 42.0));
+        }
+        let status = unsafe { jit_helper_cell_init(frame.as_ptr(), cells.as_ptr(), count, 0, 0) };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+        let status = unsafe { jit_helper_cell_init(frame.as_ptr(), cells.as_ptr(), count, 3, 0) };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+
+        // A non-number cell value deopts the numeric load.
+        let status =
+            unsafe { jit_helper_cell_load(frame.as_mut_ptr(), cells.as_ptr(), count, 1, 2) };
+        assert_eq!(status, HelperStatus::Ok as i32);
+        assert!(matches!(frame[1], Value::Number(n) if n == 42.0));
+        let text_cells = [Some(cell(
+            Value::String(JsString::from_str("x")),
+            true,
+            true,
+        ))];
+        let mut out = f64::NAN;
+        let status = unsafe { jit_helper_cell_to_number(text_cells.as_ptr(), 1, 0, &mut out) };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+        assert!(out.is_nan());
+    }
+
+    #[test]
+    fn reset_lexical_requires_vm_pointer() {
+        let mut frame = [Value::Number(1.0)];
+        let status = unsafe {
+            jit_helper_reset_lexical(
+                std::ptr::null_mut(),
+                frame.as_mut_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(status, HelperStatus::Deopt as i32);
+        assert_eq!(
+            unsafe { jit_helper_local_init(std::ptr::null_mut(), frame.as_mut_ptr(), 0, 0) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_local_initialized(std::ptr::null_mut(), 0) },
+            HelperStatus::Deopt as i32
+        );
+    }
+
+    #[test]
+    fn box_typeof_writes_tokens_and_slot_to_f64_checks_kind() {
+        let mut out = Value::Undefined;
+        unsafe { jit_helper_box_typeof(&mut out, 3) };
+        assert!(matches!(&out, Value::String(text) if text.to_lossy_string() == "number"));
+        unsafe { jit_helper_box_typeof(&mut out, 9) };
+        assert!(matches!(&out, Value::String(text) if text.to_lossy_string() == "number"));
+
+        let frame = [
+            Value::Undefined,
+            Value::Null,
+            Value::Number(2.5),
+            Value::Boolean(true),
+        ];
+        let mut value = 0.0;
+        assert_eq!(
+            unsafe { jit_helper_slot_to_f64(frame.as_ptr(), 0, 0, &mut value) },
+            HelperStatus::Ok as i32
+        );
+        assert!(value.is_nan());
+        assert_eq!(
+            unsafe { jit_helper_slot_to_f64(frame.as_ptr(), 1, 1, &mut value) },
+            HelperStatus::Ok as i32
+        );
+        assert_eq!(value, 0.0);
+        assert_eq!(
+            unsafe { jit_helper_slot_to_f64(frame.as_ptr(), 2, 2, &mut value) },
+            HelperStatus::Ok as i32
+        );
+        assert_eq!(value, 2.5);
+        assert_eq!(
+            unsafe { jit_helper_slot_to_f64(frame.as_ptr(), 3, 3, &mut value) },
+            HelperStatus::Ok as i32
+        );
+        assert_eq!(value, 1.0);
+        assert_eq!(
+            unsafe { jit_helper_slot_to_f64(frame.as_ptr(), 3, 2, &mut value) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_slot_to_f64(std::ptr::null(), 0, 0, &mut value) },
+            HelperStatus::Deopt as i32
+        );
+    }
+
+    #[test]
+    fn slot_to_number_reads_numbers_only() {
+        let frame = [Value::Number(8.5), Value::String(JsString::from_str("8.5"))];
+        let mut out = f64::NAN;
+        assert_eq!(
+            unsafe { jit_helper_slot_to_number(frame.as_ptr(), 0, &mut out) },
+            HelperStatus::Ok as i32
+        );
+        assert_eq!(out, 8.5);
+        let mut out = f64::NAN;
+        assert_eq!(
+            unsafe { jit_helper_slot_to_number(frame.as_ptr(), 1, &mut out) },
+            HelperStatus::Deopt as i32
+        );
+        assert!(out.is_nan());
+        assert_eq!(
+            unsafe { jit_helper_slot_to_number(std::ptr::null(), 0, &mut out) },
+            HelperStatus::Deopt as i32
+        );
+    }
+
+    #[test]
+    fn to_property_key_fast_path() {
+        let mut frame = vec![
+            Value::Number(0.0),
+            Value::Number(42.0),
+            Value::Number(-0.0),
+            Value::String(JsString::from_str("foo")),
+            Value::Number(-1.0),
+            Value::Number(1.5),
+            Value::Boolean(true),
+            Value::Number(4_294_967_295.0),
+            Value::Undefined,
+        ];
+        let cases: [(usize, &str); 4] = [(0, "0"), (1, "42"), (2, "0"), (3, "foo")];
+        for (slot, expected) in cases {
+            assert_eq!(
+                unsafe { jit_helper_to_property_key(frame.as_mut_ptr(), 8, slot) },
+                HelperStatus::Ok as i32
+            );
+            assert!(
+                matches!(&frame[8], Value::String(s) if s.to_lossy_string() == expected),
+                "slot {slot} produced {:?}",
+                frame[8]
+            );
+        }
+        assert_eq!(
+            unsafe { jit_helper_to_property_key(frame.as_mut_ptr(), 8, 7) },
+            HelperStatus::Ok as i32
+        );
+        assert!(matches!(&frame[8], Value::String(s) if s.to_lossy_string() == "4294967295"));
+        for slot in [4usize, 5, 6] {
+            assert_eq!(
+                unsafe { jit_helper_to_property_key(frame.as_mut_ptr(), 8, slot) },
+                HelperStatus::Deopt as i32,
+                "slot {slot}"
+            );
+        }
+        assert_eq!(
+            unsafe { jit_helper_to_property_key(std::ptr::null_mut(), 0, 0) },
+            HelperStatus::Deopt as i32
+        );
+    }
+
+    #[test]
+    fn add_fast_path_concatenates_strings_and_adds_numbers() {
+        let mut frame = vec![
+            Value::String(JsString::from_str("ab")),
+            Value::String(JsString::from_str("cd")),
+            Value::Number(1.5),
+            Value::Number(2.5),
+            Value::Boolean(true),
+        ];
+        assert_eq!(
+            unsafe { jit_helper_add(frame.as_mut_ptr(), 4, 0, 1) },
+            HelperStatus::Ok as i32
+        );
+        assert!(matches!(&frame[4], Value::String(s) if s.to_lossy_string() == "abcd"));
+        assert_eq!(
+            unsafe { jit_helper_add(frame.as_mut_ptr(), 4, 2, 3) },
+            HelperStatus::Ok as i32
+        );
+        assert!(matches!(frame[4], Value::Number(n) if n == 4.0));
+        assert_eq!(
+            unsafe { jit_helper_add(frame.as_mut_ptr(), 4, 0, 2) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_add(std::ptr::null_mut(), 0, 0, 1) },
+            HelperStatus::Deopt as i32
+        );
+    }
+
+    #[test]
+    fn binary_fast_path_numbers_and_strings() {
+        let mut frame = vec![
+            Value::Number(5.0),
+            Value::Number(2.0),
+            Value::String(JsString::from_str("a")),
+            Value::String(JsString::from_str("b")),
+            Value::Undefined,
+        ];
+        let op = |variant: BinaryOp| variant as i32;
+        let run = |frame: &mut [Value], opcode: i32| unsafe {
+            jit_helper_binary(frame.as_mut_ptr(), 4, opcode, 0, 1)
+        };
+        assert_eq!(run(&mut frame, op(BinaryOp::Add)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 7.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::Sub)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 3.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::Mul)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 10.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::Div)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 2.5));
+        assert_eq!(run(&mut frame, op(BinaryOp::Rem)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 1.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::Pow)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 25.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::BitAnd)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 0.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::BitOr)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 7.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::BitXor)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 7.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::Shl)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 20.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::Shr)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 1.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::UShr)), 0);
+        assert!(matches!(frame[4], Value::Number(n) if n == 1.0));
+        assert_eq!(run(&mut frame, op(BinaryOp::Less)), 0);
+        assert!(matches!(frame[4], Value::Boolean(false)));
+        assert_eq!(run(&mut frame, op(BinaryOp::LessEq)), 0);
+        assert!(matches!(frame[4], Value::Boolean(false)));
+        assert_eq!(run(&mut frame, op(BinaryOp::Greater)), 0);
+        assert!(matches!(frame[4], Value::Boolean(true)));
+        assert_eq!(run(&mut frame, op(BinaryOp::GreaterEq)), 0);
+        assert!(matches!(frame[4], Value::Boolean(true)));
+        assert_eq!(run(&mut frame, op(BinaryOp::StrictEq)), 0);
+        assert!(matches!(frame[4], Value::Boolean(false)));
+        assert_eq!(run(&mut frame, op(BinaryOp::StrictNe)), 0);
+        assert!(matches!(frame[4], Value::Boolean(true)));
+
+        // NaN comparisons are all false.
+        frame[0] = Value::Number(f64::NAN);
+        frame[1] = Value::Number(1.0);
+        for variant in [
+            BinaryOp::Less,
+            BinaryOp::LessEq,
+            BinaryOp::Greater,
+            BinaryOp::GreaterEq,
+            BinaryOp::StrictEq,
+        ] {
+            assert_eq!(run(&mut frame, op(variant)), 0);
+            assert!(matches!(frame[4], Value::Boolean(false)), "{variant:?}");
+        }
+        assert_eq!(run(&mut frame, op(BinaryOp::StrictNe)), 0);
+        assert!(matches!(frame[4], Value::Boolean(true)));
+
+        // String comparisons and concat.
+        let str_run = |frame: &mut [Value], opcode: i32| unsafe {
+            jit_helper_binary(frame.as_mut_ptr(), 4, opcode, 2, 3)
+        };
+        assert_eq!(str_run(&mut frame, op(BinaryOp::Add)), 0);
+        assert!(matches!(&frame[4], Value::String(s) if s.to_lossy_string() == "ab"));
+        assert_eq!(str_run(&mut frame, op(BinaryOp::Less)), 0);
+        assert!(matches!(frame[4], Value::Boolean(true)));
+        assert_eq!(str_run(&mut frame, op(BinaryOp::StrictEq)), 0);
+        assert!(matches!(frame[4], Value::Boolean(false)));
+        assert_eq!(str_run(&mut frame, op(BinaryOp::StrictNe)), 0);
+        assert!(matches!(frame[4], Value::Boolean(true)));
+        // String - String needs coercion: deopt.
+        assert_eq!(
+            str_run(&mut frame, op(BinaryOp::Sub)),
+            HelperStatus::Deopt as i32
+        );
+
+        // Number/string strict equality is decided without coercion.
+        frame[0] = Value::Number(1.0);
+        frame[1] = Value::String(JsString::from_str("1"));
+        assert_eq!(run(&mut frame, op(BinaryOp::StrictEq)), 0);
+        assert!(matches!(frame[4], Value::Boolean(false)));
+        assert_eq!(run(&mut frame, op(BinaryOp::StrictNe)), 0);
+        assert!(matches!(frame[4], Value::Boolean(true)));
+        // Number + string requires ToString: deopt.
+        assert_eq!(
+            run(&mut frame, op(BinaryOp::Add)),
+            HelperStatus::Deopt as i32
+        );
+
+        // Undefined operands and invalid op codes deopt.
+        frame[0] = Value::Undefined;
+        assert_eq!(
+            run(&mut frame, op(BinaryOp::Add)),
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(run(&mut frame, 99), HelperStatus::Deopt as i32);
+        assert_eq!(
+            unsafe { jit_helper_binary(std::ptr::null_mut(), 0, op(BinaryOp::Add), 0, 1) },
+            HelperStatus::Deopt as i32
+        );
+    }
+
+    #[test]
+    fn unary_fast_path_primitives() {
+        let mut frame = vec![
+            Value::Number(5.0),
+            Value::Boolean(true),
+            Value::Boolean(false),
+            Value::String(JsString::from_str("ab")),
+            Value::String(JsString::from_str("")),
+            Value::Undefined,
+            Value::Null,
+            Value::Undefined,
+        ];
+        let run = |frame: &mut [Value], op: UnaryOp, slot: usize| unsafe {
+            jit_helper_unary(frame.as_mut_ptr(), 7, op as i32, slot)
+        };
+        let token_is = |frame: &[Value], expected: &str| matches!(&frame[7], Value::String(s) if s.to_lossy_string() == expected);
+
+        // Number.
+        assert_eq!(run(&mut frame, UnaryOp::Plus, 0), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n == 5.0));
+        assert_eq!(run(&mut frame, UnaryOp::Minus, 0), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n == -5.0));
+        assert_eq!(run(&mut frame, UnaryOp::Not, 0), 0);
+        assert!(matches!(frame[7], Value::Boolean(false)));
+        assert_eq!(run(&mut frame, UnaryOp::BitNot, 0), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n == -6.0));
+        assert_eq!(run(&mut frame, UnaryOp::TypeOf, 0), 0);
+        assert!(token_is(&frame, "number"));
+        assert_eq!(run(&mut frame, UnaryOp::Void, 0), 0);
+        assert!(matches!(frame[7], Value::Undefined));
+
+        // Booleans.
+        assert_eq!(run(&mut frame, UnaryOp::Plus, 1), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n == 1.0));
+        assert_eq!(run(&mut frame, UnaryOp::Plus, 2), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n == 0.0));
+        assert_eq!(run(&mut frame, UnaryOp::Minus, 1), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n == -1.0));
+        assert_eq!(run(&mut frame, UnaryOp::Not, 1), 0);
+        assert!(matches!(frame[7], Value::Boolean(false)));
+        assert_eq!(run(&mut frame, UnaryOp::BitNot, 1), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n == -2.0));
+        assert_eq!(run(&mut frame, UnaryOp::TypeOf, 1), 0);
+        assert!(token_is(&frame, "boolean"));
+
+        // Undefined and null.
+        assert_eq!(run(&mut frame, UnaryOp::Plus, 5), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n.is_nan()));
+        assert_eq!(run(&mut frame, UnaryOp::Minus, 5), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n.is_nan()));
+        assert_eq!(run(&mut frame, UnaryOp::Not, 5), 0);
+        assert!(matches!(frame[7], Value::Boolean(true)));
+        assert_eq!(run(&mut frame, UnaryOp::BitNot, 5), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n == -1.0));
+        assert_eq!(run(&mut frame, UnaryOp::TypeOf, 5), 0);
+        assert!(token_is(&frame, "undefined"));
+
+        assert_eq!(run(&mut frame, UnaryOp::Plus, 6), 0);
+        assert!(matches!(frame[7], Value::Number(n) if n == 0.0));
+        assert_eq!(run(&mut frame, UnaryOp::Not, 6), 0);
+        assert!(matches!(frame[7], Value::Boolean(true)));
+        assert_eq!(run(&mut frame, UnaryOp::TypeOf, 6), 0);
+        assert!(token_is(&frame, "object"));
+
+        // Strings: !, typeof, void only.
+        assert_eq!(run(&mut frame, UnaryOp::Not, 3), 0);
+        assert!(matches!(frame[7], Value::Boolean(false)));
+        assert_eq!(run(&mut frame, UnaryOp::Not, 4), 0);
+        assert!(matches!(frame[7], Value::Boolean(true)));
+        assert_eq!(run(&mut frame, UnaryOp::TypeOf, 3), 0);
+        assert!(token_is(&frame, "string"));
+        assert_eq!(run(&mut frame, UnaryOp::Void, 3), 0);
+        assert!(matches!(frame[7], Value::Undefined));
+        assert_eq!(
+            run(&mut frame, UnaryOp::Plus, 3),
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            run(&mut frame, UnaryOp::Minus, 3),
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            run(&mut frame, UnaryOp::BitNot, 3),
+            HelperStatus::Deopt as i32
+        );
+
+        // Invalid op code and null register array.
+        assert_eq!(
+            unsafe { jit_helper_unary(frame.as_mut_ptr(), 7, 99, 0) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_unary(std::ptr::null_mut(), 7, UnaryOp::Plus as i32, 0) },
+            HelperStatus::Deopt as i32
+        );
+    }
+
+    #[test]
+    fn vm_helpers_reject_null_vm_and_pointer_arguments() {
+        let mut frame = vec![Value::Undefined; 2];
+        let constants = [Value::String(JsString::from_str("Math"))];
+        let null = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { jit_helper_get_global(null, frame.as_mut_ptr(), 0, constants.as_ptr(), 0) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe {
+                jit_helper_get_global_or_undefined(
+                    null,
+                    frame.as_mut_ptr(),
+                    0,
+                    constants.as_ptr(),
+                    0,
+                )
+            },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_typeof_global(null, frame.as_mut_ptr(), 0, constants.as_ptr(), 0) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_make_function(null, frame.as_mut_ptr(), 0, 0) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_new_object(null, frame.as_mut_ptr(), 0) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_new_array(null, frame.as_mut_ptr(), 0, 0) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_get_prop(null, frame.as_mut_ptr(), 0, 0, constants.as_ptr(), 0,) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_set_prop(null, frame.as_ptr(), 0, constants.as_ptr(), 0, 0,) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_define_prop(null, frame.as_ptr(), 0, constants.as_ptr(), 0, 0,) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_get_elem(null, frame.as_mut_ptr(), 0, 0, 0) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_set_elem(null, frame.as_ptr(), 0, 0, 0) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe { jit_helper_call(null, frame.as_mut_ptr(), 0, 0, 0, std::ptr::null()) },
+            HelperStatus::Deopt as i32
+        );
+        assert_eq!(
+            unsafe {
+                jit_helper_call_method(null, frame.as_mut_ptr(), 0, 0, 0, 0, std::ptr::null())
+            },
+            HelperStatus::Deopt as i32
+        );
     }
 }

@@ -592,6 +592,10 @@ enum JitOutcome {
     /// value (the run-loop's own return); `None` means the value went to a
     /// caller register.
     FrameReturned(Option<Value>),
+    /// The native chunk returned status `-2`: a pending JS exception was
+    /// stored in `Vm::jit_pending_error` and the run loop dispatches it
+    /// exactly like an interpreter `Err(error)`.
+    Threw(JsError),
 }
 
 pub struct Vm {
@@ -724,6 +728,11 @@ pub struct Vm {
     /// state exists only when the embedder opted in through `enable_jit`.
     #[cfg(feature = "jit")]
     jit: Option<crate::jit::JitRuntime>,
+    /// @trace REQ-BAOJS-011 pending JS exception stored by a native chunk
+    /// (status `-2`) or a fast-call native callee; the driver consumes it and
+    /// feeds it to the ordinary exception dispatch.
+    #[cfg(feature = "jit")]
+    jit_pending_error: Option<JsError>,
 }
 
 impl Vm {
@@ -850,6 +859,8 @@ impl Vm {
             current_native_callee: None,
             #[cfg(feature = "jit")]
             jit: None,
+            #[cfg(feature = "jit")]
+            jit_pending_error: None,
         }
     }
 
@@ -1351,6 +1362,413 @@ impl Vm {
     #[cfg(feature = "jit")]
     pub fn jit_native_executions(&self) -> u64 {
         self.jit.as_ref().map_or(0, |jit| jit.native_executions)
+    }
+
+    /// @trace REQ-BAOJS-011 stores a pending JS exception reported by native
+    /// code (status `-2`). The driver takes it and dispatches it through the
+    /// ordinary exception path.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_store_pending_error(&mut self, error: JsError) {
+        self.jit_pending_error = Some(error);
+    }
+
+    /// @trace REQ-BAOJS-011 consumes the pending JS exception, if any.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_take_pending_error(&mut self) -> Option<JsError> {
+        self.jit_pending_error.take()
+    }
+
+    /// @trace REQ-BAOJS-011 resolves a global name for native `GetGlobal`:
+    /// compiler-internal callee markers first, then the realm global map.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_lookup_global(&self, name: &JsString) -> Option<Value> {
+        if let Some(internal) = self.internal_callee(name) {
+            return Some(internal);
+        }
+        let key = PropertyKey::from_string(name);
+        self.globals.borrow().get(&key)
+    }
+
+    /// @trace REQ-BAOJS-011 resolves a global name for native
+    /// `GetGlobalOrUndefined` / `TypeOfGlobal`: internal markers first, then
+    /// the realm global map with `undefined` on a miss.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_lookup_global_or_undefined(&self, name: &JsString) -> Value {
+        self.jit_lookup_global(name).unwrap_or(Value::Undefined)
+    }
+
+    /// @trace REQ-BAOJS-011 `typeof <global>` for native `TypeOfGlobal`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_typeof_global(&mut self, name: &JsString) -> Value {
+        let value = self.jit_lookup_global_or_undefined(name);
+        Value::String(JsString::from_str(value.type_of()))
+    }
+
+    /// @trace REQ-BAOJS-011 sets `frame.locals[slot].initialized` for native
+    /// `InitReg` / `ResetLexical` helpers; `-1` when the slot is not a local.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_set_local_initialized(&mut self, slot: usize, initialized: bool) -> i32 {
+        let Some(frame) = self.frames.last_mut() else {
+            return -1;
+        };
+        match frame.locals.get_mut(slot).and_then(|entry| entry.as_mut()) {
+            Some(state) => {
+                state.initialized = initialized;
+                0
+            }
+            None => -1,
+        }
+    }
+
+    /// @trace REQ-BAOJS-011 `MakeFunction` body for native code: creates the
+    /// closure for `function_index` of the current frame's program. Returns
+    /// `0` (wrote `*dst`) or `-2` (pending error stored).
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_make_function(&mut self, function_index: u32, dst: &mut Value) -> i32 {
+        match self.make_function_value(function_index) {
+            Ok(value) => {
+                *dst = value;
+                0
+            }
+            Err(error) => {
+                self.jit_store_pending_error(error);
+                -2
+            }
+        }
+    }
+
+    /// @trace REQ-BAOJS-011 fast native call entry used by
+    /// `jit_helper_call` / `jit_helper_call_method`. Returns `0` (wrote
+    /// `*dst`), `-1` (no side effect; the interpreter must execute the Call),
+    /// `-2` (pending error stored).
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_fast_call(
+        &mut self,
+        callee: &Value,
+        receiver: Option<&Value>,
+        args: &[Value],
+        dst: &mut Value,
+    ) -> i32 {
+        let Value::Function(function) = callee else {
+            return -1;
+        };
+        match &function.kind {
+            FunctionKind::Native(_) => {
+                let this_value = receiver.cloned().unwrap_or(Value::Undefined);
+                match self.call_sync(callee, this_value, args.to_vec()) {
+                    Ok(value) => {
+                        *dst = value;
+                        0
+                    }
+                    Err(error) => {
+                        self.jit_store_pending_error(error);
+                        -2
+                    }
+                }
+            }
+            FunctionKind::User {
+                program,
+                index,
+                upvalues,
+            } => {
+                let program = Rc::clone(program);
+                let index = *index;
+                let upvalues = upvalues.clone();
+                let chunk = match program.functions.get(index as usize) {
+                    Some(chunk) => chunk,
+                    None => return -1,
+                };
+                if chunk.is_arrow
+                    || chunk.is_async
+                    || chunk.generator_state_slot.is_some()
+                    || !chunk.handlers.is_empty()
+                    || chunk.arguments_slot.is_some()
+                {
+                    return -1;
+                }
+                let parameters = match usize::try_from(chunk.parameters) {
+                    Ok(count) => count,
+                    Err(_) => return -1,
+                };
+                // Missing params would arrive as `undefined` and fail the
+                // native entry guard; let the interpreter build the frame.
+                if args.len() < parameters {
+                    return -1;
+                }
+                if args[..parameters]
+                    .iter()
+                    .any(|value| !matches!(value, Value::Number(_)))
+                {
+                    return -1;
+                }
+                // One-slot last-call cache: the bench hot loops repeatedly
+                // call the same function on the same program; reuse the
+                // compiled code without re-locking the tier map.
+                let program_ptr = Rc::as_ptr(&program) as *const u8;
+                let code = if let Some(jit) = self.jit.as_ref() {
+                    if let Some((ptr, idx, cached)) = &jit.last_call {
+                        if *ptr == program_ptr && *idx == index {
+                            Some(cached.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let code = match code {
+                    Some(c) => c,
+                    None => {
+                        let Some(c) = self.jit_compile_for_call(&program, index) else {
+                            return -1;
+                        };
+                        if let Some(jit) = self.jit.as_mut() {
+                            jit.last_call = Some((program_ptr, index, c.clone()));
+                        }
+                        c
+                    }
+                };
+                let register_count = code.register_count;
+                if register_count < parameters {
+                    return -1;
+                }
+                self.run_jit_fast_call(code, &program, index, &upvalues, &args[..parameters], dst)
+            }
+            FunctionKind::Bound { .. } => -1,
+        }
+    }
+
+    /// @trace REQ-BAOJS-011 invokes a fast-call-eligible user chunk natively
+    /// on a pooled register array (`active_frames`). Status `0` wrote
+    /// `*dst`; `-1` means the chunk deopted at `resume_pc == 0` and was
+    /// rejected (no side effect; the caller must let the interpreter execute
+    /// the call); `-2` means a pending error was stored.
+    #[cfg(feature = "jit")]
+    fn run_jit_fast_call(
+        &mut self,
+        code: crate::jit::JitCode,
+        program: &Rc<Program>,
+        index: u32,
+        upvalues: &[BindingCellRef],
+        params: &[Value],
+        dst: &mut Value,
+    ) -> i32 {
+        let register_count = code.register_count;
+        let mut registers = match self.jit.as_mut().and_then(|jit| jit.spare_frames.pop()) {
+            Some(mut registers) => {
+                registers.clear();
+                registers.resize(register_count, Value::Undefined);
+                registers
+            }
+            None => vec![Value::Undefined; register_count],
+        };
+        for (slot, value) in registers.iter_mut().zip(params) {
+            *slot = value.clone();
+        }
+        let registers_ptr = registers.as_mut_ptr();
+        let vm_ptr = self as *mut Vm as *mut std::ffi::c_void;
+        let constants_ptr = code.constants.as_ptr();
+        let constant_count = code.constants.len();
+        let upvalues_ptr = upvalues.as_ptr();
+        let upvalue_count = upvalues.len();
+        if let Some(jit) = self.jit.as_mut() {
+            jit.active_frames.push(registers);
+        }
+        let mut out = std::mem::MaybeUninit::<Value>::uninit();
+        // SAFETY: `registers_ptr` points into this call's own register vector,
+        // which sits on `active_frames` for the whole call (a GC root) and is
+        // never resized during it; `constants_ptr` is owned by the `JitCode`
+        // kept alive by the tier state; `upvalues_ptr` points to the callee's
+        // upvalue slice for the call duration.
+        let status = unsafe {
+            let entry_fn = code.entry_fn();
+            entry_fn(
+                registers_ptr,
+                register_count,
+                out.as_mut_ptr(),
+                vm_ptr,
+                constants_ptr,
+                constant_count,
+                std::ptr::null(),
+                0,
+                upvalues_ptr,
+                upvalue_count,
+            )
+        };
+        if let Some(jit) = self.jit.as_mut() {
+            jit.native_executions += 1;
+        }
+        let registers = self
+            .jit
+            .as_mut()
+            .and_then(|jit| jit.active_frames.pop())
+            .unwrap_or_default();
+        match status {
+            0 => {
+                // SAFETY: the callee initialised `out` on success.
+                *dst = unsafe { out.assume_init() };
+                self.jit_park_registers(registers);
+                0
+            }
+            -1 => {
+                let Some(payload) = crate::jit::take_pending_deopt() else {
+                    self.jit_store_pending_error(JsError::internal(
+                        "native fast call deopted without recording a resume point",
+                    ));
+                    self.jit_park_registers(registers);
+                    return -2;
+                };
+                if payload.resume_pc == 0 {
+                    if let Some(jit) = self.jit.as_mut() {
+                        jit.tier_state(program, index).reject();
+                    }
+                    self.jit_park_registers(registers);
+                    return -1;
+                }
+                self.resume_fast_call(
+                    program,
+                    index,
+                    upvalues,
+                    params,
+                    registers,
+                    payload.resume_pc,
+                    dst,
+                )
+            }
+            -2 => {
+                self.jit_park_registers(registers);
+                -2
+            }
+            _ => {
+                self.jit_store_pending_error(JsError::internal(
+                    "native fast call returned an unknown status",
+                ));
+                self.jit_park_registers(registers);
+                -2
+            }
+        }
+    }
+
+    /// Clears a spent fast-call register array (dropping its owned `Value`s so
+    /// it holds nothing GC-visible) and returns it to the spare pool.
+    #[cfg(feature = "jit")]
+    fn jit_park_registers(&mut self, mut registers: Vec<Value>) {
+        registers.clear();
+        if let Some(jit) = self.jit.as_mut() {
+            jit.spare_frames.push(registers);
+        }
+    }
+
+    /// @trace REQ-BAOJS-011 resumes a deopted native fast call in a
+    /// reconstructed interpreter frame: the callee's pooled register array
+    /// becomes the frame's register array and `run_to` runs from `resume_pc`.
+    #[cfg(feature = "jit")]
+    fn resume_fast_call(
+        &mut self,
+        program: &Rc<Program>,
+        index: u32,
+        upvalues: &[BindingCellRef],
+        params: &[Value],
+        registers: Vec<Value>,
+        resume_pc: usize,
+        dst: &mut Value,
+    ) -> i32 {
+        if self.frames.len() >= self.max_depth {
+            self.jit_store_pending_error(JsError::range("call stack size exceeded"));
+            return -2;
+        }
+        let object_prototype = self.object_prototype.clone();
+        let array_iterator_intrinsic = self.array_iterator_intrinsic.clone();
+        let mut frame = match Self::make_frame(
+            program,
+            index,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            upvalues.to_vec(),
+            &object_prototype,
+            &array_iterator_intrinsic,
+            None,
+            CallMeta::default(),
+        ) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.jit_store_pending_error(error);
+                return -2;
+            }
+        };
+        frame.registers = registers;
+        let parameter_count = usize::try_from(
+            program
+                .functions
+                .get(index as usize)
+                .map_or(0, |chunk| chunk.parameters),
+        )
+        .unwrap_or(0);
+        for (value, parameter) in frame.registers.iter_mut().take(parameter_count).zip(params) {
+            *value = parameter.clone();
+        }
+        frame.pc = resume_pc;
+        let stop_depth = self.frames.len();
+        self.frames.push(frame);
+        match self.run_to(stop_depth) {
+            Ok(Some(value)) => {
+                *dst = value;
+                0
+            }
+            Ok(None) => {
+                self.jit_store_pending_error(JsError::internal(
+                    "deopted fast call completed without a value",
+                ));
+                -2
+            }
+            Err(error) => {
+                self.jit_store_pending_error(error);
+                -2
+            }
+        }
+    }
+
+    /// @trace REQ-BAOJS-011 compiles or obtains the native entry of
+    /// `(program, index)` when the chunk is fast-call eligible; `None` when the
+    /// interpreter must run the call instead.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_compile_for_call(
+        &mut self,
+        program: &Rc<Program>,
+        index: u32,
+    ) -> Option<crate::jit::JitCode> {
+        let chunk = program.functions.get(index as usize)?;
+        let tier_state = self.jit.as_mut()?.tier_state(program, index);
+        if tier_state.is_rejected() {
+            return None;
+        }
+        if let Some(code) = tier_state.jit_code() {
+            return Some(code);
+        }
+        if !chunk_fast_call_eligible(chunk) {
+            return None;
+        }
+        let compilation = self
+            .jit
+            .as_mut()
+            .expect("jit present")
+            .compiler
+            .compile_chunk(chunk);
+        match compilation {
+            Ok(code) => {
+                tier_state.install_jit_code(code.clone());
+                Some(code)
+            }
+            Err(_) => {
+                tier_state.reject();
+                None
+            }
+        }
     }
 
     pub fn set_limits(&mut self, max_steps: u64, max_depth: usize) {
@@ -3599,7 +4017,7 @@ impl Vm {
                     );
                 match compilation {
                     Ok(code) => {
-                        tier_state.install_jit_code(code);
+                        tier_state.install_jit_code(code.clone());
                         self.run_native_chunk(code, tier_state)
                     }
                     Err(error) => {
@@ -3644,56 +4062,89 @@ impl Vm {
         tier_state: std::rc::Rc<crate::jit::TierState>,
     ) -> Result<JitOutcome, JsError> {
         let register_count = code.register_count;
-        let (registers_ptr, actual_count) = {
+        let (registers_ptr, actual_count, cells_ptr, cell_count, upvalues_ptr, upvalue_count) = {
             let frame = self
                 .frames
                 .last()
                 .ok_or_else(|| JsError::internal("native entry without a frame"))?;
-            (frame.registers.as_ptr(), frame.registers.len())
+            (
+                frame.registers.as_ptr(),
+                frame.registers.len(),
+                frame.cells.as_ptr(),
+                frame.cells.len(),
+                frame.upvalues.as_ptr(),
+                frame.upvalues.len(),
+            )
         };
         if actual_count != register_count {
             return Err(JsError::internal(
                 "native entry register count disagrees with the frame",
             ));
         }
+        let constants_ptr = code.constants.as_ptr();
+        let constant_count = code.constants.len();
+        let vm_ptr = self as *mut Vm as *mut std::ffi::c_void;
         let mut out = std::mem::MaybeUninit::<Value>::uninit();
-        // SAFETY: `registers_ptr` points to the frame's own live register
-        // array, which outlives the call and holds exactly `register_count`
-        // initialised `Value`s (the borrow of `self.frames` ended above, but
-        // the vector itself is not moved or resized during the call). `out` is
-        // writable uninitialised storage the callee may initialise on success.
-        // The compiled code is owned by the tier state, which is owned by the
-        // `JitRuntime` that outlives this frame transition.
-        let entry_fn = unsafe { code.entry_fn() };
-        let status = unsafe { entry_fn(registers_ptr, register_count, out.as_mut_ptr()) };
+        // SAFETY: the register/cells/upvalue pointers point into the frame's
+        // own live vectors, which outlive the call and are not moved or
+        // resized during it; `constants_ptr` points into the `JitCode`'s
+        // preboxed constant array, owned by the tier state (which lives in
+        // the `JitRuntime` outliving this frame transition); `out` is writable
+        // uninitialised storage the callee may initialise on success.
+        let status = unsafe {
+            let entry_fn = code.entry_fn();
+            entry_fn(
+                registers_ptr as *mut Value,
+                register_count,
+                out.as_mut_ptr(),
+                vm_ptr,
+                constants_ptr,
+                constant_count,
+                cells_ptr,
+                cell_count,
+                upvalues_ptr,
+                upvalue_count,
+            )
+        };
         if let Some(jit) = self.jit.as_mut() {
             jit.native_executions += 1;
         }
-        if status == 0 {
-            // SAFETY: the callee initialised `out` on success.
-            let value = unsafe { out.assume_init() };
-            // The completion goes through the ordinary frame unwind, which
-            // writes a caller destination register or yields the value to
-            // the run loop for a destination-less frame.
-            let outcome = self.return_from_frame(value)?;
-            Ok(JitOutcome::FrameReturned(outcome))
-        } else {
-            // Deopt: consume the recorded resume point.
-            let Some(payload) = crate::jit::take_pending_deopt() else {
-                return Err(JsError::internal(
-                    "native chunk deopted without recording a resume point",
-                ));
-            };
-            if payload.resume_pc == 0 {
-                // The only deopt that resumes at pc 0 is the entry-invariant
-                // guard, which would fail identically on every retry; reject
-                // the chunk so the interpreter proceeds and no loop forms.
-                tier_state.reject();
+        match status {
+            0 => {
+                // SAFETY: the callee initialised `out` on success.
+                let value = unsafe { out.assume_init() };
+                // The completion goes through the ordinary frame unwind,
+                // which writes a caller destination register or yields the
+                // value to the run loop for a destination-less frame.
+                let outcome = self.return_from_frame(value)?;
+                Ok(JitOutcome::FrameReturned(outcome))
             }
-            if let Some(frame) = self.frames.last_mut() {
-                frame.pc = payload.resume_pc;
+            -2 => {
+                let Some(error) = self.jit_take_pending_error() else {
+                    return Err(JsError::internal(
+                        "native chunk reported a throw without a stored error",
+                    ));
+                };
+                Ok(JitOutcome::Threw(error))
             }
-            Ok(JitOutcome::ContinueInterpretation)
+            _ => {
+                // Deopt: consume the recorded resume point.
+                let Some(payload) = crate::jit::take_pending_deopt() else {
+                    return Err(JsError::internal(
+                        "native chunk deopted without recording a resume point",
+                    ));
+                };
+                if payload.resume_pc == 0 {
+                    // The only deopt that resumes at pc 0 is the entry-invariant
+                    // guard, which would fail identically on every retry; reject
+                    // the chunk so the interpreter proceeds and no loop forms.
+                    tier_state.reject();
+                }
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.pc = payload.resume_pc;
+                }
+                Ok(JitOutcome::ContinueInterpretation)
+            }
         }
     }
 
@@ -3826,6 +4277,20 @@ impl Vm {
                     // (`return_dst`); `return_from_frame` already wrote it, so
                     // the loop continues with the caller.
                     continue;
+                }
+                JitOutcome::Threw(error) => {
+                    // A pending JS exception stored by native code follows the
+                    // exact interpreter `Err(error)` dispatch path.
+                    if error.throwable() && self.dispatch_exception(&error, stop_depth)? {
+                        if self.pending_await {
+                            self.pending_await = false;
+                            if self.frames.len() <= stop_depth {
+                                return Ok(Some(Value::Undefined));
+                            }
+                        }
+                        continue;
+                    }
+                    return Err(error);
                 }
             }
             // A callee may come from another script of the same realm, so the
@@ -4499,59 +4964,7 @@ impl Vm {
                 self.write(src, Value::Undefined)?;
             }
             Instruction::MakeFunction { dst, function } => {
-                self.maybe_collect_garbage();
-                // The created closure belongs to the frame's program, not
-                // to the VM's entry script: a function may be invoked from
-                // another script of the same realm.
-                let program = self
-                    .frames
-                    .last()
-                    .map(|frame| frame.program.clone())
-                    .ok_or_else(|| JsError::internal("MakeFunction without frame"))?;
-                // @trace REQ-PURE-015 the closure captures the cells named
-                // by its chunk's upvalue source list from the creating frame.
-                // @trace REQ-BAOJS-038 arrow functions are not constructible
-                // (§9.2.3): no prototype object, IsConstructor false.
-                let is_arrow = program
-                    .functions
-                    .get(function as usize)
-                    .is_some_and(|chunk| chunk.is_arrow);
-                let sources = program
-                    .functions
-                    .get(function as usize)
-                    .ok_or_else(|| JsError::internal("function index out of range"))?
-                    .upvalues
-                    .clone();
-                let upvalues = self.collect_upvalues(&sources)?;
-                let value = Value::Function(JsFunction::user(program, function, None, upvalues));
-                if let Value::Function(created) = &value {
-                    created.set_realm(Some(self.globals.clone()));
-                    created.set_object_proto(Some(self.function_prototype.clone()));
-                    if !is_arrow {
-                        // Every ordinary function carries a fresh `prototype`
-                        // object whose `constructor` links back to the function.
-                        // The pair is an `Rc` cycle, exactly like ECMAScript's
-                        // own function/prototype pair. @trace REQ-PURE-015
-                        let prototype_object =
-                            JsObject::new_with_prototype(Some(self.object_prototype.clone()));
-                        crate::gc::register_object(&prototype_object);
-                        define_with_attributes(
-                            &prototype_object,
-                            "constructor",
-                            Value::Function(created.clone()),
-                            PropertyAttributes::builtin(),
-                        );
-                        created.define_property_with_attributes(
-                            "prototype",
-                            Value::Object(prototype_object),
-                            PropertyAttributes {
-                                writable: true,
-                                enumerable: false,
-                                configurable: false,
-                            },
-                        );
-                    }
-                }
+                let value = self.make_function_value(function)?;
                 self.write(dst, value)?;
             }
             Instruction::GetGlobal { dst, name } => {
@@ -6956,6 +7369,63 @@ impl Vm {
         }
     }
 
+    /// @trace REQ-BAOJS-011 `MakeFunction` body shared by the interpreter arm
+    /// and the native `jit_helper_make_function` path: builds the closure for
+    /// `function` of the current frame's program (realm, upvalue sources,
+    /// non-arrow `prototype` object with its `constructor` back-link).
+    fn make_function_value(&mut self, function: u32) -> Result<Value, JsError> {
+        self.maybe_collect_garbage();
+        // The created closure belongs to the frame's program, not to the VM's
+        // entry script: a function may be invoked from another script of the
+        // same realm.
+        let program = self
+            .frames
+            .last()
+            .map(|frame| frame.program.clone())
+            .ok_or_else(|| JsError::internal("MakeFunction without frame"))?;
+        // @trace REQ-PURE-015 the closure captures the cells named by its
+        // chunk's upvalue source list from the creating frame.
+        // @trace REQ-BAOJS-038 arrow functions are not constructible (§9.2.3):
+        // no prototype object, IsConstructor false.
+        let chunk = program
+            .functions
+            .get(function as usize)
+            .ok_or_else(|| JsError::internal("function index out of range"))?;
+        let is_arrow = chunk.is_arrow;
+        let sources = chunk.upvalues.clone();
+        let upvalues = self.collect_upvalues(&sources)?;
+        let value = Value::Function(JsFunction::user(program, function, None, upvalues));
+        if let Value::Function(created) = &value {
+            created.set_realm(Some(self.globals.clone()));
+            created.set_object_proto(Some(self.function_prototype.clone()));
+            if !is_arrow {
+                // Every ordinary function carries a fresh `prototype` object
+                // whose `constructor` links back to the function. The pair is
+                // an `Rc` cycle, exactly like ECMAScript's own
+                // function/prototype pair. @trace REQ-PURE-015
+                let prototype_object =
+                    JsObject::new_with_prototype(Some(self.object_prototype.clone()));
+                crate::gc::register_object(&prototype_object);
+                define_with_attributes(
+                    &prototype_object,
+                    "constructor",
+                    Value::Function(created.clone()),
+                    PropertyAttributes::builtin(),
+                );
+                created.define_property_with_attributes(
+                    "prototype",
+                    Value::Object(prototype_object),
+                    PropertyAttributes {
+                        writable: true,
+                        enumerable: false,
+                        configurable: false,
+                    },
+                );
+            }
+        }
+        Ok(value)
+    }
+
     fn binary(&mut self, op: BinaryOp, left: Value, right: Value) -> Result<Value, JsError> {
         use BinaryOp as Op;
         match op {
@@ -7017,6 +7487,64 @@ impl Vm {
             Op::TypeOf => Ok(Value::String(JsString::from_str(value.type_of()))),
             Op::Void => Ok(Value::Undefined),
         }
+    }
+}
+
+/// @trace REQ-BAOJS-011 whether `chunk` may run on the native fast-call path
+/// (`Vm::jit_compile_for_call` / `Vm::run_jit_fast_call`): structural gate
+/// passes, no cell locals, ordinary function shape (not arrow / async /
+/// generator, no handlers, no arguments object) and every instruction is
+/// `Native` — a deopt point would hand a half-executed native call to the
+/// interpreter, which has no equivalent reconstructed frame contract for
+/// loop-internal resume; fast-call chunks run entirely native. `InitReg` /
+/// `ResetLexical` are excluded too: their helpers set the initialized flag
+/// through `Vm::frames.last()`, which is the caller frame during a fast call
+/// (the callee has no interpreter frame until a deopt reconstructs one).
+#[cfg(feature = "jit")]
+fn chunk_fast_call_eligible(chunk: &baojs_bytecode::Chunk) -> bool {
+    use baojs_bytecode::Instruction;
+    if crate::jit::cfg::structural_ok(chunk).is_err() {
+        return false;
+    }
+    if chunk.is_arrow
+        || chunk.is_async
+        || chunk.generator_state_slot.is_some()
+        || !chunk.handlers.is_empty()
+        || chunk.arguments_slot.is_some()
+    {
+        return false;
+    }
+    if chunk.locals.iter().any(|local| local.cell) {
+        return false;
+    }
+    if chunk.instructions.iter().any(|instruction| {
+        matches!(
+            instruction,
+            Instruction::LoadThis { .. }
+                | Instruction::LoadSelf { .. }
+                | Instruction::LoadNewTarget { .. }
+                | Instruction::LoadArg { .. }
+                | Instruction::ArgCount { .. }
+                | Instruction::RestArgs { .. }
+                | Instruction::FreshCell { .. }
+                | Instruction::InitReg { .. }
+                | Instruction::ResetLexical { .. }
+                | Instruction::GeneratorCreate { .. }
+                | Instruction::Yield { .. }
+                | Instruction::Await { .. }
+                | Instruction::TryPush { .. }
+                | Instruction::TryPop
+                | Instruction::Throw { .. }
+        )
+    }) {
+        return false;
+    }
+    match crate::jit::cfg::analyze(chunk) {
+        Ok(analysis) => analysis.blocks.iter().all(|block| {
+            (block.start..block.end)
+                .all(|pc| analysis.action.get(pc) == Some(&crate::jit::cfg::StepAction::Native))
+        }),
+        Err(_) => false,
     }
 }
 
@@ -7168,6 +7696,17 @@ impl crate::gc::GcRoot for Vm {
         // every live suspension.
         for suspension in self.async_suspensions.iter().flatten() {
             visitor.visit_cell(&suspension.frame.this_cell);
+        }
+        // @trace REQ-BAOJS-011 native fast-call frames hold owned Values in
+        // pooled register arrays; visit every register so a collection never
+        // frees a heap node still reachable from native code.
+        #[cfg(feature = "jit")]
+        if let Some(jit) = &self.jit {
+            for registers in &jit.active_frames {
+                for value in registers {
+                    visitor.visit_value(value);
+                }
+            }
         }
         self.visit_promise_roots(visitor);
     }

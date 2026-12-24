@@ -10,7 +10,6 @@
 //! OrdinarySet dispatch invokes getters/setters with the receiver.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use baojs_bytecode::Program;
@@ -20,7 +19,7 @@ use crate::error::JsError;
 use crate::number;
 use crate::object::{
     CollectionSlot, ObjectKind, ObjectRef, PropertyAccessor, PropertyAttributes, PropertyKey,
-    PrototypeValue, ProxyObject, is_length, proxy_slots,
+    PropertyMap, PrototypeValue, ProxyObject, is_length, proxy_slots,
 };
 use crate::string::JsString;
 use crate::vm::Vm;
@@ -81,18 +80,18 @@ pub enum ConstructorKind {
 pub struct JsFunction {
     pub name: Option<JsString>,
     pub kind: FunctionKind,
-    pub properties: RefCell<HashMap<PropertyKey, Value>>,
+    pub properties: RefCell<PropertyMap<Value>>,
     /// @trace REQ-BAOJS-028 own property attributes for a function object's
     /// property bag (built-in `length`/`name`, fixed Symbol members, bound
     /// metadata). Kept per function so descriptor-aware reads, writes and
     /// deletes observe the ECMA-262 attribute set.
-    pub attributes: RefCell<HashMap<PropertyKey, PropertyAttributes>>,
+    pub attributes: RefCell<PropertyMap<PropertyAttributes>>,
     /// @trace REQ-BAOJS-014 own accessor properties defined on a function
     /// object (a class's static getter/setter has the constructor function as
     /// its [[HomeObject]]). Same separate table as `JsObject::accessors`; the
     /// VM's OrdinaryGet/OrdinarySet dispatch invokes getter/setter with the
     /// receiver.
-    pub accessors: RefCell<HashMap<PropertyKey, PropertyAccessor>>,
+    pub accessors: RefCell<PropertyMap<PropertyAccessor>>,
     /// @trace REQ-BAOJS-028 the function's [[Prototype]] link. It shares the
     /// object model's `PrototypeValue` edge so a function may inherit from a
     /// function (class constructor inheritance) or an ordinary object.
@@ -168,9 +167,9 @@ impl JsFunction {
                 index,
                 upvalues: upvalues.clone(),
             },
-            properties: RefCell::new(HashMap::new()),
-            attributes: RefCell::new(HashMap::new()),
-            accessors: RefCell::new(HashMap::new()),
+            properties: RefCell::new(PropertyMap::default()),
+            attributes: RefCell::new(PropertyMap::default()),
+            accessors: RefCell::new(PropertyMap::default()),
             proto: RefCell::new(None),
             realm: RefCell::new(crate::vm::creation_realm()),
             is_class_constructor: false,
@@ -231,9 +230,9 @@ impl JsFunction {
         let created: FunctionRef = Rc::new(Self {
             name: Some(JsString::from_str(name)),
             kind: FunctionKind::Native(function),
-            properties: RefCell::new(HashMap::new()),
-            attributes: RefCell::new(HashMap::new()),
-            accessors: RefCell::new(HashMap::new()),
+            properties: RefCell::new(PropertyMap::default()),
+            attributes: RefCell::new(PropertyMap::default()),
+            accessors: RefCell::new(PropertyMap::default()),
             proto: RefCell::new(None),
             realm: RefCell::new(crate::vm::creation_realm()),
             is_class_constructor: false,
@@ -280,9 +279,9 @@ impl JsFunction {
                 index,
                 upvalues: upvalues.clone(),
             },
-            properties: RefCell::new(HashMap::new()),
-            attributes: RefCell::new(HashMap::new()),
-            accessors: RefCell::new(HashMap::new()),
+            properties: RefCell::new(PropertyMap::default()),
+            attributes: RefCell::new(PropertyMap::default()),
+            accessors: RefCell::new(PropertyMap::default()),
             proto: RefCell::new(None),
             realm: RefCell::new(crate::vm::creation_realm()),
             is_class_constructor: true,
@@ -318,9 +317,9 @@ impl JsFunction {
                 index,
                 upvalues: upvalues.clone(),
             },
-            properties: RefCell::new(HashMap::new()),
-            attributes: RefCell::new(HashMap::new()),
-            accessors: RefCell::new(HashMap::new()),
+            properties: RefCell::new(PropertyMap::default()),
+            attributes: RefCell::new(PropertyMap::default()),
+            accessors: RefCell::new(PropertyMap::default()),
             proto: RefCell::new(None),
             realm: RefCell::new(crate::vm::creation_realm()),
             is_class_constructor: false,
@@ -360,9 +359,9 @@ impl JsFunction {
                 bound_this: bound_this.clone(),
                 bound_args: bound_args.clone(),
             },
-            properties: RefCell::new(HashMap::new()),
-            attributes: RefCell::new(HashMap::new()),
-            accessors: RefCell::new(HashMap::new()),
+            properties: RefCell::new(PropertyMap::default()),
+            attributes: RefCell::new(PropertyMap::default()),
+            accessors: RefCell::new(PropertyMap::default()),
             proto: RefCell::new(prototype),
             realm: RefCell::new(None),
             is_class_constructor: false,

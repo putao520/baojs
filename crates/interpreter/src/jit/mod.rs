@@ -14,7 +14,8 @@
 //!     flushable-at-deopt eligibility check.
 //! *   [`compiler`] — bytecode `Chunk` → Cranelift CLIF → native code via
 //!     `Context::compile` + `JITModule::define_function_bytes` +
-//!     `ModuleReloc::from_mach_reloc` (the stack-map-capable path).
+//!     `ModuleReloc::from_mach_reloc` (the stack-map-capable path); stage B
+//!     lowers slot-resident heap registers and the native call fast path.
 //! *   [`deopt`] — Tier-1 Option A deoptimization (`jit_deopt` helper, the
 //!     pending-deopt slot and `DeoptReason`).
 //! *   [`helpers`] — the runtime helpers called from native code: the entry-
@@ -25,6 +26,16 @@
 //! registry + configurable promotion threshold). `Vm::enable_jit` creates it
 //! and `Vm::jit_safe_point` / `Vm::run_native_chunk` drive native entries;
 //! both live in `vm.rs` behind the same feature flag.
+//!
+//! # Stage B runtime model
+//!
+//! Stage B keeps heap `Value`s slot-resident: they live in the frame register
+//! array, owned and thus GC roots, and runtime helpers take slot indices into
+//! that array rather than raw `Value`s that outlive a call. Native fast calls
+//! push their callee register array onto [`JitRuntime::active_frames`] (a
+//! pool visited by `Vm`'s `GcRoot`), so values held by an in-flight native
+//! callee stay reachable. Helpers return status codes: `0` ok, `-1` deopt
+//! before any side effect, `-2` pending JS exception stored in `Vm`.
 //!
 //! # GC contract (REQ-BAOJS-011)
 //!
@@ -111,6 +122,8 @@ use std::rc::Rc;
 
 use baojs_bytecode::Program;
 
+use crate::value::Value;
+
 /// Per-`Vm` JIT driver state. Created only by `Vm::enable_jit`; `None` means
 /// the VM is a pure interpreter (the default, and the only mode when the
 /// `jit` feature is off at compile time).
@@ -125,6 +138,19 @@ pub(crate) struct JitRuntime {
     pub(crate) tiers: HashMap<(usize, u32), (Rc<Program>, Rc<TierState>)>,
     /// Native entries executed since `enable_jit` (observability).
     pub(crate) native_executions: u64,
+    /// Native fast-call register arrays currently executing on the native
+    /// entry stack (GC roots while a native callee runs). Strictly LIFO: each
+    /// nesting level pushes exactly one array before entering native code and
+    /// pops it after return, so a callee never acquires the caller's array.
+    pub(crate) active_frames: Vec<Vec<Value>>,
+    /// Pooled spare register arrays awaiting reuse. They hold no live `Value`s
+    /// (cleared on release) and are therefore not GC roots.
+    pub(crate) spare_frames: Vec<Vec<Value>>,
+    /// Last successful fast-call compile cache: `(program_ptr, chunk_index,
+    /// compiled_code)`. fib/function-calls hot loops repeatedly call the same
+    /// function on the same program, so this avoids a tier-map lock + Rc clone
+    /// on every call.
+    pub(crate) last_call: Option<(*const u8, u32, crate::jit::JitCode)>,
 }
 
 impl JitRuntime {
@@ -134,6 +160,9 @@ impl JitRuntime {
             threshold,
             tiers: HashMap::new(),
             native_executions: 0,
+            active_frames: Vec::new(),
+            spare_frames: Vec::new(),
+            last_call: None,
         })
     }
 

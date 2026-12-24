@@ -4,20 +4,45 @@
 //! on a JIT-enabled VM with the promotion threshold 0 (promote on first
 //! entry) — then asserts the completion `Value` is bit-identical and that the
 //! native tier really ran. A second family of cases checks the shape gate on
-//! source-compiled chunks (a chunk outside the numeric straight-line subset
-//! must never compile; it stays interpreted and still produces the same
-//! result as the interpreter-only run).
+//! source-compiled chunks (a chunk with unsupported structure — generators,
+//! async, handlers, `arguments` — must never compile; it stays interpreted
+//! and still produces the same result as the interpreter-only run).
+//!
+//! # Stage B
+//!
+//! Stage B widens the native instruction set beyond numeric control flow:
+//! strings (`Const` String and rope concatenation through `Add`), globals
+//! (`GetGlobal`/`GetGlobalOrUndefined`/`TypeOfGlobal`), `MakeFunction`,
+//! `NewObject`/`NewArray`, property and element access (`GetProp`/`SetProp`/
+//! `DefineProp`/`GetElem`/`SetElem`/`ToPropertyKey`), upvalues
+//! (`GetUpvalue`/`SetUpvalue`), and `Call`/`CallMethod` with a fast native
+//! call path for eligible user functions (all params `Number`, no cell
+//! locals, no `InitReg`/`ResetLexical`/`LoadThis`, no handlers or
+//! generators). Heap values stay slot-resident in the frame register array.
+//! A chunk that contains deopt points still compiles: an unsupported
+//! instruction resumes in the interpreter at that `pc` for the rest of the
+//! frame, and a helper failure (`-1`) deopts before any side effect. Native
+//! coverage is observed only through `Vm::jit_native_executions() > 0`, which
+//! counts native entries including fast calls.
 //!
 //! # Frozen differential subset
 //!
-//! * numeric arithmetic chains (`Mul`, `Div`, `Sub`; the `Add` operator is
-//!   outside the fast path because string concatenation lives there),
+//! * numeric arithmetic chains (`Mul`, `Div`, `Sub`, `Add`),
 //! * nullish placeholders (`null` is `ToNumber` 0, `undefined` is NaN),
 //! * negative zero (`Unary Minus` lowers to `fneg`, preserving the sign),
 //! * overflow to `Infinity` and `0/0` → NaN,
 //! * moves/register copies, `Pop`, `void`,
-//! * out-of-subset shapes that must stay interpreted (strings, `Add`, global
-//!   writes, loops, try/catch, calls, generators, closures).
+//! * strings and `Add` on heap operands (rope concatenation),
+//! * globals (`GetGlobal`/`GetGlobalOrUndefined`/`TypeOfGlobal`) and
+//!   `MakeFunction`,
+//! * property and element access (`GetProp`/`SetProp`/`DefineProp`/`GetElem`/
+//!   `SetElem`/`ToPropertyKey`), object/array construction (`NewObject`/
+//!   `NewArray`), upvalues (`GetUpvalue`/`SetUpvalue`),
+//! * calls (`Call`/`CallMethod`, including fast calls of eligible user
+//!   functions),
+//! * out-of-subset shapes that must stay interpreted (generators, async,
+//!   try/catch handlers, `arguments`, cell locals in fast-call callees,
+//!   class/construct/proxy/for-of shapes).
 //!
 //! # Performance gates (measured by the farm V task 8.1, not asserted here)
 //!
@@ -31,7 +56,7 @@
 use std::rc::Rc;
 
 use baojs_bytecode::{BinaryOp, Chunk, Constant, Instruction, Program, UnaryOp};
-use baojs_interpreter::{HostHooks, Value, Vm, compile};
+use baojs_interpreter::{HostHooks, JsString, Value, Vm, compile};
 
 struct SilentHost;
 
@@ -309,7 +334,7 @@ fn differential_cases() -> Vec<(&'static str, Rc<Program>, bool)> {
         ),
         ("add-is-native", binary_chunk(BinaryOp::Add, 1.0, 2.0), true),
         (
-            "string-const-is-not-native",
+            "string-const-is-native",
             chunk(
                 vec![
                     Instruction::Const {
@@ -321,7 +346,7 @@ fn differential_cases() -> Vec<(&'static str, Rc<Program>, bool)> {
                 vec![Constant::String(vec![0x61])],
                 1,
             ),
-            false,
+            true,
         ),
     ]
 }
@@ -623,4 +648,140 @@ fn jit_root_registry_keeps_values_visible() {
     assert_eq!(seen, 2);
     roots.clear();
     assert!(roots.is_empty());
+}
+
+#[test]
+fn stage_b_fib_recursion_runs_native() {
+    let actual = assert_tiers_agree_native(
+        "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } fib(18);",
+        true,
+    );
+    assert_eq!(actual, number_key(2584.0));
+}
+
+#[test]
+fn stage_b_string_concat_runs_native() {
+    let actual = assert_tiers_agree_native(
+        "var s = \"\"; var i = 0; while (i < 200) { s = s + \"ab\"; i = i + 1; } s.length;",
+        true,
+    );
+    assert_eq!(actual, number_key(400.0));
+}
+
+#[test]
+fn stage_b_array_index_runs_native() {
+    let actual = assert_tiers_agree_native(
+        "var a = []; var i = 0; while (i < 500) { a[i] = i * 2; i = i + 1; } \
+         var s = 0; i = 0; while (i < a.length) { s = s + a[i]; i = i + 1; } s;",
+        true,
+    );
+    assert_eq!(actual, number_key(249500.0));
+}
+
+#[test]
+fn stage_b_object_property_runs_native() {
+    let actual = assert_tiers_agree_native(
+        "var o = { x: 0 }; var i = 0; while (i < 500) { o.x = o.x + i; i = i + 1; } o.x;",
+        true,
+    );
+    assert_eq!(actual, number_key(124750.0));
+}
+
+#[test]
+fn stage_b_function_calls_run_native() {
+    let actual = assert_tiers_agree_native(
+        "function inc(v) { return v + 1; } var v = 0; var i = 0; \
+         while (i < 500) { v = inc(v); i = i + 1; } v;",
+        true,
+    );
+    assert_eq!(actual, number_key(500.0));
+}
+
+#[test]
+fn stage_b_global_and_typeof_global_run_native() {
+    let actual = assert_tiers_agree_native(
+        "var n = 0; for (var i = 0; i < 3; i++) { n = n + i; } typeof missingGlobalName;",
+        true,
+    );
+    assert_eq!(actual, key(&Value::String(JsString::from_str("undefined"))));
+}
+
+#[test]
+fn stage_b_upvalue_closure_runs_native() {
+    let actual = assert_tiers_agree_native(
+        "function make() { var c = 0; return function () { c = c + 1; return c; }; } \
+         var f = make(); f(); f(); f();",
+        true,
+    );
+    assert_eq!(actual, number_key(3.0));
+}
+
+#[test]
+fn stage_b_call_method_and_native_callee_match() {
+    let actual = assert_tiers_agree_native(
+        "function twice(x) { return x * 2; } [1, 2, 3].map(twice).join(\",\");",
+        true,
+    );
+    assert_eq!(actual, key(&Value::String(JsString::from_str("2,4,6"))));
+}
+
+#[test]
+fn stage_b_deopt_after_partial_native_execution_resumes_equivalently() {
+    let partial = "var s = \"\"; var i = 0; while (i < 20) { s = s + \"x\"; i = i + 1; } s.length;";
+    let actual = assert_tiers_agree_native(partial, true);
+    assert_eq!(actual, number_key(20.0));
+
+    // The `try` body carries exception handlers, so that chunk stays
+    // interpreted on both tiers; only tier agreement and the result are
+    // asserted here.
+    let handled =
+        "var o = {}; o.a = 1; try { o.a = o.a + 1; throw 1; } catch (e) { o.a = o.a + 10; } o.a;";
+    let (interpreted, jitted, _executions) = compile_and_run_tiers(handled);
+    assert_eq!(interpreted, jitted, "tier disagreement on: {handled}");
+    let value = interpreted.expect("handled source must complete");
+    assert_eq!(value, number_key(12.0));
+}
+
+#[test]
+fn stage_b_fast_call_rejects_non_number_arguments_gracefully() {
+    let actual = assert_tiers_agree_native("function id(v) { return v; } id(\"s\") + id(1);", true);
+    assert_eq!(actual, key(&Value::String(JsString::from_str("s1"))));
+}
+
+#[test]
+fn stage_b_throwing_native_propagation_matches_interpreter() {
+    let cases = [
+        ("var o = null; o.x;", "TypeError"),
+        ("function f() { missing(); } f();", "ReferenceError"),
+    ];
+    for (source, expected_kind) in cases {
+        let program = compile(source).expect("source compiles");
+        let interpreted = run_hand_built(Rc::clone(&program), false);
+        let jitted = run_hand_built(Rc::clone(&program), true);
+        assert_eq!(interpreted, jitted, "tier disagreement on: {source}");
+        let error = interpreted.expect_err("source must throw on both tiers");
+        assert!(
+            error.starts_with(expected_kind),
+            "expected a {expected_kind} on: {source} (got `{error}`)"
+        );
+    }
+}
+
+#[test]
+fn stage_b_shape_gate() {
+    let object_program = compile("var o = { x: 1 }; o.x = o.x + 1;").expect("source compiles");
+    assert!(
+        baojs_interpreter::jit::chunk_shape_supported(&object_program.functions[0]),
+        "expected the script chunk of an object property program to be shape-supported"
+    );
+    let generator_program = compile("function* g() { yield 1; }").expect("source compiles");
+    let generator_body = generator_program
+        .functions
+        .iter()
+        .find(|chunk| chunk.generator_state_slot.is_some())
+        .expect("generator body chunk present");
+    assert!(
+        !baojs_interpreter::jit::chunk_shape_supported(generator_body),
+        "expected whole-chunk rejection for the generator body"
+    );
 }

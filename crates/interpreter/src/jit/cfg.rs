@@ -1,20 +1,23 @@
-//! @trace REQ-BAOJS-011 Tier-1 JIT v2 static analysis.
+//! @trace REQ-BAOJS-011 Tier-1 JIT v3 static analysis.
 //! Register-kind dataflow, basic-block CFG and per-step deopt classification
-//! over a bytecode `Chunk`. `analyze` is filled in by the next implementation
-//! step; this module currently provides the type surface and structural gate.
+//! over a bytecode `Chunk` (design: docs/jit-stage-b-design.md §1 and A.5).
+//! Registers classify as SSA numeric-like kinds or slot-resident kinds; any
+//! register that can hold a slot-resident kind at a reachable pc is
+//! slot-resident for the whole function (`Analysis::slot_resident`).
 
 use std::collections::BTreeSet;
 
 use baojs_bytecode::{BinaryOp, Chunk, Constant, Instruction, Register, UnaryOp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RegKind {
+pub enum RegKind {
     Undefined,
     Null,
     Number,
     Boolean,
     TypeOfTag(u8),
     StringConst(u32),
+    Heap,
     Unknown,
 }
 
@@ -22,7 +25,9 @@ impl RegKind {
     pub(crate) fn placeholder(self) -> f64 {
         match self {
             Self::Undefined | Self::Number | Self::Unknown => f64::NAN,
-            Self::Null | Self::Boolean | Self::TypeOfTag(_) | Self::StringConst(_) => 0.0,
+            Self::Null | Self::Boolean | Self::TypeOfTag(_) | Self::StringConst(_) | Self::Heap => {
+                0.0
+            }
         }
     }
 
@@ -31,6 +36,17 @@ impl RegKind {
             self,
             Self::Undefined | Self::Null | Self::Number | Self::Boolean
         )
+    }
+
+    /// True for the SSA numeric-like kinds (represented by a CLIF `F64` placeholder).
+    pub(crate) fn is_ssa(self) -> bool {
+        self.is_numeric_like()
+    }
+
+    /// True for the slot-resident kinds: the authoritative value lives in the
+    /// frame register array and no deopt flush is needed.
+    pub(crate) fn is_slot(self) -> bool {
+        matches!(self, Self::StringConst(_) | Self::Heap | Self::Unknown)
     }
 
     pub(crate) fn tag_code(self) -> Option<i32> {
@@ -45,42 +61,48 @@ impl RegKind {
 }
 
 pub(crate) fn join(a: RegKind, b: RegKind) -> RegKind {
-    if a == b { a } else { RegKind::Unknown }
+    if a == b {
+        a
+    } else if a.is_slot() && b.is_slot() {
+        RegKind::Heap
+    } else if a.is_numeric_like() && b.is_numeric_like() {
+        RegKind::Unknown
+    } else {
+        RegKind::Heap
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StepAction {
+pub enum StepAction {
     Native,
     Deopt,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Block {
+pub struct Block {
     pub start: usize,
     pub end: usize,
     pub successors: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Analysis {
+pub struct Analysis {
     pub env_at: Vec<Vec<RegKind>>,
     pub action: Vec<StepAction>,
     pub blocks: Vec<Block>,
     pub block_of: Vec<usize>,
     pub block_env: Vec<Vec<RegKind>>,
-}
-
-fn non_flushable(kind: RegKind) -> bool {
-    matches!(
-        kind,
-        RegKind::Unknown | RegKind::TypeOfTag(_) | RegKind::StringConst(_)
-    )
+    /// Per register: true iff any reachable pc classifies the register as a
+    /// slot-resident kind (`StringConst`, `Heap` or `Unknown`). Once a register
+    /// is slot-resident its authoritative value is the frame slot for the whole
+    /// function, so native code never needs to flush it at a deopt point.
+    pub slot_resident: Vec<bool>,
 }
 
 /// Classifies one instruction against `env`; on `Native`, `env` is updated
 /// in place to reflect the destinations the instruction defines. On `Deopt`,
 /// `env` is left untouched.
-fn step(chunk: &Chunk, instruction: &Instruction, env: &mut [RegKind]) -> StepAction {
+pub(crate) fn step(chunk: &Chunk, instruction: &Instruction, env: &mut [RegKind]) -> StepAction {
     match instruction {
         Instruction::Const { dst, constant } => {
             let kind = match chunk.constants.get(*constant as usize) {
@@ -89,46 +111,69 @@ fn step(chunk: &Chunk, instruction: &Instruction, env: &mut [RegKind]) -> StepAc
                 Some(Constant::Null) => RegKind::Null,
                 Some(Constant::Undefined) => RegKind::Undefined,
                 Some(Constant::String(_)) => RegKind::StringConst(*constant),
-                Some(Constant::BigInt(_)) | None => return StepAction::Deopt,
+                Some(Constant::BigInt(_)) => RegKind::Heap,
+                None => return StepAction::Deopt,
             };
             env[*dst as usize] = kind;
             StepAction::Native
         }
         Instruction::LoadReg { dst, slot } => {
-            if chunk
+            let kind = if chunk
                 .locals
                 .iter()
                 .any(|local| local.slot == *slot && local.cell)
             {
-                return StepAction::Deopt;
-            }
-            let kind = env[*slot as usize];
-            if non_flushable(kind) {
-                return StepAction::Deopt;
-            }
+                RegKind::Heap
+            } else {
+                env[*slot as usize]
+            };
             env[*dst as usize] = kind;
             StepAction::Native
         }
         Instruction::Move { dst, src } => {
             let kind = env[*src as usize];
-            if non_flushable(kind) {
-                return StepAction::Deopt;
-            }
             env[*dst as usize] = kind;
             StepAction::Native
         }
         Instruction::StoreReg { slot, src } => {
-            let local_ok = chunk.locals.iter().any(|local| {
-                local.slot == *slot && local.mutable && local.initially_initialized && !local.cell
-            });
+            let local_ok = chunk
+                .locals
+                .iter()
+                .any(|local| local.slot == *slot && local.mutable && local.initially_initialized);
             if !local_ok {
                 return StepAction::Deopt;
             }
-            let kind = env[*src as usize];
-            if non_flushable(kind) {
+            let is_cell = chunk
+                .locals
+                .iter()
+                .any(|local| local.slot == *slot && local.cell);
+            if !is_cell {
+                let kind = env[*src as usize];
+                env[*slot as usize] = kind;
+            }
+            StepAction::Native
+        }
+        Instruction::InitReg { slot, src } => {
+            if !chunk.locals.iter().any(|local| local.slot == *slot) {
                 return StepAction::Deopt;
             }
+            let kind = env[*src as usize];
             env[*slot as usize] = kind;
+            StepAction::Native
+        }
+        Instruction::ResetLexical { slots } => {
+            let all_lexical = slots.iter().all(|slot| {
+                chunk
+                    .locals
+                    .iter()
+                    .any(|local| local.slot == *slot && !local.initially_initialized)
+            });
+            if !all_lexical {
+                return StepAction::Deopt;
+            }
+            for slot in slots {
+                env[*slot as usize] = RegKind::Undefined;
+            }
             StepAction::Native
         }
         Instruction::Pop { src } => {
@@ -144,7 +189,7 @@ fn step(chunk: &Chunk, instruction: &Instruction, env: &mut [RegKind]) -> StepAc
             if left == RegKind::Unknown || right == RegKind::Unknown {
                 return StepAction::Deopt;
             }
-            if left.is_numeric_like() && right.is_numeric_like() {
+            if left.is_ssa() && right.is_ssa() {
                 let kind = match op {
                     BinaryOp::Add
                     | BinaryOp::Sub
@@ -177,77 +222,78 @@ fn step(chunk: &Chunk, instruction: &Instruction, env: &mut [RegKind]) -> StepAc
             );
             if string_compare && matches!(op, BinaryOp::StrictEq | BinaryOp::StrictNe) {
                 env[*dst as usize] = RegKind::Boolean;
-                StepAction::Native
-            } else {
-                StepAction::Deopt
+                return StepAction::Native;
             }
+            if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) {
+                return StepAction::Deopt;
+            }
+            env[*dst as usize] = RegKind::Heap;
+            StepAction::Native
         }
         Instruction::Unary { dst, op, src } => {
             let kind = env[*src as usize];
-            match op {
-                UnaryOp::Plus | UnaryOp::Minus => {
-                    if kind.is_numeric_like() {
-                        env[*dst as usize] = RegKind::Number;
-                        StepAction::Native
-                    } else {
-                        StepAction::Deopt
-                    }
-                }
-                UnaryOp::Not => {
-                    if kind.is_numeric_like()
-                        || matches!(kind, RegKind::StringConst(_) | RegKind::TypeOfTag(_))
-                    {
-                        env[*dst as usize] = RegKind::Boolean;
-                        StepAction::Native
-                    } else {
-                        StepAction::Deopt
-                    }
-                }
-                UnaryOp::BitNot => {
-                    if kind.is_numeric_like() {
-                        env[*dst as usize] = RegKind::Number;
-                        StepAction::Native
-                    } else {
-                        StepAction::Deopt
-                    }
-                }
-                UnaryOp::Void => {
-                    if kind == RegKind::Unknown {
-                        StepAction::Deopt
-                    } else {
-                        env[*dst as usize] = RegKind::Undefined;
-                        StepAction::Native
-                    }
-                }
-                UnaryOp::TypeOf => {
-                    let tag = match kind {
+            let result = match kind {
+                RegKind::Undefined | RegKind::Null | RegKind::Number | RegKind::Boolean => match op
+                {
+                    UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot => RegKind::Number,
+                    UnaryOp::Not => RegKind::Boolean,
+                    UnaryOp::Void => RegKind::Undefined,
+                    UnaryOp::TypeOf => RegKind::TypeOfTag(match kind {
                         RegKind::Undefined => 0,
                         RegKind::Null => 1,
                         RegKind::Boolean => 2,
                         RegKind::Number => 3,
                         _ => return StepAction::Deopt,
-                    };
-                    env[*dst as usize] = RegKind::TypeOfTag(tag);
-                    StepAction::Native
-                }
-            }
+                    }),
+                },
+                RegKind::TypeOfTag(_) => match op {
+                    UnaryOp::Not => RegKind::Boolean,
+                    UnaryOp::Void => RegKind::Undefined,
+                    UnaryOp::TypeOf => RegKind::Heap,
+                    UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot => return StepAction::Deopt,
+                },
+                RegKind::StringConst(_) => match op {
+                    UnaryOp::Not => RegKind::Boolean,
+                    UnaryOp::Plus
+                    | UnaryOp::Minus
+                    | UnaryOp::BitNot
+                    | UnaryOp::Void
+                    | UnaryOp::TypeOf => RegKind::Heap,
+                },
+                RegKind::Heap | RegKind::Unknown => RegKind::Heap,
+            };
+            env[*dst as usize] = result;
+            StepAction::Native
         }
         Instruction::Jump { .. } => StepAction::Native,
-        Instruction::JumpIfFalse { condition, .. } | Instruction::JumpIfTrue { condition, .. } => {
-            if non_flushable(env[*condition as usize]) {
-                StepAction::Deopt
-            } else {
-                StepAction::Native
-            }
-        }
+        Instruction::JumpIfFalse { .. } | Instruction::JumpIfTrue { .. } => StepAction::Native,
         Instruction::Return { src } => {
-            if non_flushable(env[*src as usize]) {
+            if matches!(env[*src as usize], RegKind::TypeOfTag(_)) {
                 StepAction::Deopt
             } else {
                 StepAction::Native
             }
         }
         Instruction::ReturnUndefined => StepAction::Native,
+        Instruction::GetGlobal { dst, .. }
+        | Instruction::GetGlobalOrUndefined { dst, .. }
+        | Instruction::TypeOfGlobal { dst, .. }
+        | Instruction::MakeFunction { dst, .. }
+        | Instruction::NewObject { dst }
+        | Instruction::NewArray { dst, .. }
+        | Instruction::GetUpvalue { dst, .. }
+        | Instruction::GetProp { dst, .. }
+        | Instruction::GetElem { dst, .. }
+        | Instruction::ToPropertyKey { dst, .. }
+        | Instruction::Call { dst, .. }
+        | Instruction::CallMethod { dst, .. } => {
+            env[*dst as usize] = RegKind::Heap;
+            StepAction::Native
+        }
+        Instruction::SetUpvalue { .. }
+        | Instruction::SetProp { .. }
+        | Instruction::DefineProp { .. }
+        | Instruction::SetElem { .. } => StepAction::Native,
         _ => StepAction::Deopt,
     }
 }
@@ -256,6 +302,230 @@ fn join_env_into(acc: &mut [RegKind], other: &[RegKind]) {
     for (slot, kind) in acc.iter_mut().zip(other) {
         *slot = join(*slot, *kind);
     }
+}
+
+/// Reads and writes of one instruction for backward liveness. `uses` are
+/// registers whose current value the instruction may observe; `defs` are
+/// registers it overwrites. Instructions outside the native set fall back to
+/// "every operand is a use" (conservative: they are deopt points, so extra
+/// liveness only ever keeps a join sound, never misses one).
+fn instruction_uses_defs(
+    instruction: &Instruction,
+    uses: &mut Vec<Register>,
+    defs: &mut Vec<Register>,
+) {
+    uses.clear();
+    defs.clear();
+    match instruction {
+        Instruction::Const { dst, .. } => defs.push(*dst),
+        Instruction::LoadReg { dst, slot } => {
+            uses.push(*slot);
+            defs.push(*dst);
+        }
+        Instruction::StoreReg { slot, src } => {
+            uses.push(*src);
+            defs.push(*slot);
+        }
+        Instruction::InitReg { slot, src } => {
+            uses.push(*src);
+            defs.push(*slot);
+        }
+        Instruction::Move { dst, src } => {
+            uses.push(*src);
+            defs.push(*dst);
+        }
+        Instruction::Binary { dst, lhs, rhs, .. } => {
+            uses.push(*lhs);
+            uses.push(*rhs);
+            defs.push(*dst);
+        }
+        Instruction::Unary { dst, src, .. } => {
+            uses.push(*src);
+            defs.push(*dst);
+        }
+        Instruction::Jump { .. } => {}
+        Instruction::JumpIfFalse { condition, .. } | Instruction::JumpIfTrue { condition, .. } => {
+            uses.push(*condition);
+        }
+        Instruction::Call {
+            dst,
+            function,
+            args,
+        } => {
+            uses.push(*function);
+            uses.extend(args.iter().copied());
+            defs.push(*dst);
+        }
+        Instruction::CallMethod {
+            dst,
+            function,
+            this,
+            args,
+        } => {
+            uses.push(*function);
+            uses.push(*this);
+            uses.extend(args.iter().copied());
+            defs.push(*dst);
+        }
+        Instruction::Return { src } => uses.push(*src),
+        Instruction::Pop { src } => defs.push(*src),
+        Instruction::MakeFunction { dst, .. } => defs.push(*dst),
+        Instruction::GetGlobal { dst, .. }
+        | Instruction::GetGlobalOrUndefined { dst, .. }
+        | Instruction::TypeOfGlobal { dst, .. } => defs.push(*dst),
+        Instruction::SetGlobal { src, .. }
+        | Instruction::InitGlobal { src, .. }
+        | Instruction::DefineGlobal { src, .. } => uses.push(*src),
+        Instruction::LoadSelf { dst } => defs.push(*dst),
+        Instruction::ReturnUndefined => {}
+        Instruction::NewObject { dst } => defs.push(*dst),
+        Instruction::NewArray { dst, .. } => defs.push(*dst),
+        Instruction::GetProp { dst, object, .. } => {
+            uses.push(*object);
+            defs.push(*dst);
+        }
+        Instruction::SetProp { object, src, .. } | Instruction::DefineProp { object, src, .. } => {
+            uses.push(*object);
+            uses.push(*src);
+        }
+        Instruction::GetElem { dst, object, key } => {
+            uses.push(*object);
+            uses.push(*key);
+            defs.push(*dst);
+        }
+        Instruction::SetElem {
+            object, key, src, ..
+        }
+        | Instruction::DefineElem { object, key, src } => {
+            uses.push(*object);
+            uses.push(*key);
+            uses.push(*src);
+        }
+        Instruction::ToPropertyKey { dst, src } => {
+            uses.push(*src);
+            defs.push(*dst);
+        }
+        Instruction::GetUpvalue { dst, .. } => defs.push(*dst),
+        Instruction::SetUpvalue { src, .. } => uses.push(*src),
+        Instruction::ResetLexical { slots } => defs.extend(slots.iter().copied()),
+        Instruction::Throw { src } => uses.push(*src),
+        Instruction::TryPush { .. } | Instruction::TryPop => {}
+        Instruction::Construct { dst, callee, args } => {
+            uses.push(*callee);
+            uses.extend(args.iter().copied());
+            defs.push(*dst);
+        }
+        Instruction::InstanceOf { dst, value, ctor } => {
+            uses.push(*value);
+            uses.push(*ctor);
+            defs.push(*dst);
+        }
+        Instruction::DeleteProp { dst, object, .. } => {
+            uses.push(*object);
+            defs.push(*dst);
+        }
+        Instruction::DeleteElem {
+            dst, object, key, ..
+        } => {
+            uses.push(*object);
+            uses.push(*key);
+            defs.push(*dst);
+        }
+        Instruction::ClassProto { dst, parent } => {
+            uses.push(*parent);
+            defs.push(*dst);
+        }
+        Instruction::ClassConstructor {
+            dst, proto, parent, ..
+        } => {
+            uses.push(*proto);
+            uses.push(*parent);
+            defs.push(*dst);
+        }
+        Instruction::MakeMethod { dst, home, .. } => {
+            uses.push(*home);
+            defs.push(*dst);
+        }
+        Instruction::SuperCall { dst, args } => {
+            uses.extend(args.iter().copied());
+            defs.push(*dst);
+        }
+        Instruction::SuperCallRest { dst, rest } => {
+            uses.push(*rest);
+            defs.push(*dst);
+        }
+        Instruction::SuperProp { dst, .. } => defs.push(*dst),
+        // Everything else (generator/async/destructuring surfaces, all deopt
+        // points): every operand counts as a use, nothing counts as a def.
+        _ => instruction_registers(instruction, uses),
+    }
+}
+
+/// Backward may-liveness over the block graph: `live_in[b][r]` is true when
+/// some path from block `b`'s entry reads register `r` before any
+/// redefinition. Conservative for instructions outside the native set (every
+/// operand counts as a read). A register that is **not** live at a block's
+/// entry is never read before it is redefined, so its entry kind is
+/// irrelevant — the merge below pins it to `Undefined` instead of letting a
+/// dead `Undefined ⊔ Number` join classify the register as `Unknown`/`Heap`
+/// (slot-resident) for the whole function.
+fn compute_block_liveness(
+    chunk: &Chunk,
+    blocks: &[Block],
+    successors: &[Vec<usize>],
+    registers: usize,
+) -> Vec<Vec<bool>> {
+    let m = blocks.len();
+    let mut block_use = vec![vec![false; registers]; m];
+    let mut block_def = vec![vec![false; registers]; m];
+    let mut uses: Vec<Register> = Vec::new();
+    let mut defs: Vec<Register> = Vec::new();
+    for (b, block) in blocks.iter().enumerate() {
+        for pc in block.start..block.end {
+            instruction_uses_defs(&chunk.instructions[pc], &mut uses, &mut defs);
+            for &r in &uses {
+                let r = r as usize;
+                if !block_def[b][r] {
+                    block_use[b][r] = true;
+                }
+            }
+            for &r in &defs {
+                block_def[b][r as usize] = true;
+            }
+        }
+    }
+    let mut live_in = vec![vec![false; registers]; m];
+    let mut live_out = vec![vec![false; registers]; m];
+    let mut changed = true;
+    let mut rounds = 0usize;
+    while changed {
+        rounds += 1;
+        if rounds > 100_000 {
+            break;
+        }
+        changed = false;
+        for b in (0..m).rev() {
+            for &s in &successors[b] {
+                if s == usize::MAX || s >= m {
+                    continue;
+                }
+                for r in 0..registers {
+                    if live_in[s][r] && !live_out[b][r] {
+                        live_out[b][r] = true;
+                        changed = true;
+                    }
+                }
+            }
+            for r in 0..registers {
+                let new_in = block_use[b][r] || (live_out[b][r] && !block_def[b][r]);
+                if new_in != live_in[b][r] {
+                    live_in[b][r] = new_in;
+                    changed = true;
+                }
+            }
+        }
+    }
+    live_in
 }
 
 fn transfer_block(
@@ -306,64 +576,7 @@ fn block_control_successors(
     control
 }
 
-fn instruction_uses_defs(
-    instruction: &Instruction,
-    action: StepAction,
-) -> (Vec<Register>, Vec<Register>) {
-    if action == StepAction::Deopt {
-        let mut uses = Vec::new();
-        instruction_registers(instruction, &mut uses);
-        return (uses, Vec::new());
-    }
-    match instruction {
-        Instruction::Const { dst, .. } => (Vec::new(), vec![*dst]),
-        Instruction::LoadReg { dst, slot } => (vec![*slot], vec![*dst]),
-        Instruction::Move { dst, src } => (vec![*src], vec![*dst]),
-        Instruction::StoreReg { slot, src } => (vec![*src], vec![*slot]),
-        Instruction::Pop { src } => (Vec::new(), vec![*src]),
-        Instruction::Binary { dst, lhs, rhs, .. } => (vec![*lhs, *rhs], vec![*dst]),
-        Instruction::Unary { dst, src, .. } => (vec![*src], vec![*dst]),
-        Instruction::JumpIfFalse { condition, .. } | Instruction::JumpIfTrue { condition, .. } => {
-            (vec![*condition], Vec::new())
-        }
-        Instruction::Return { src } => (vec![*src], Vec::new()),
-        _ => (Vec::new(), Vec::new()),
-    }
-}
-
-/// Computes the natural successors of `pc` inside the instruction stream.
-///
-/// Deopt points are intentionally *not* treated as having no successors: after
-/// deopt the interpreter resumes execution at the next instruction, so liveness
-/// must keep propagating along the natural edges. Otherwise a register that is
-/// read again by the interpreter after a deopt (and whose env kind is
-/// non-flushable, e.g. `TypeOfTag` / `StringConst` / `Unknown`) would be
-/// considered dead at the deopt point and silently accepted, breaking the
-/// register-value consistency contract between the JIT and the interpreter
-/// continuation (REQ-BAOJS-011).
-fn pc_successors(chunk: &Chunk, pc: usize) -> Vec<usize> {
-    let n = chunk.instructions.len();
-    match &chunk.instructions[pc] {
-        Instruction::Jump { target } => vec![*target as usize],
-        Instruction::JumpIfFalse { target, .. } | Instruction::JumpIfTrue { target, .. } => {
-            let mut succ = vec![*target as usize];
-            if pc + 1 < n {
-                succ.push(pc + 1);
-            }
-            succ
-        }
-        Instruction::Return { .. } | Instruction::ReturnUndefined => Vec::new(),
-        _ => {
-            if pc + 1 < n {
-                vec![pc + 1]
-            } else {
-                Vec::new()
-            }
-        }
-    }
-}
-
-pub(crate) fn analyze(chunk: &Chunk) -> Result<Analysis, &'static str> {
+pub fn analyze(chunk: &Chunk) -> Result<Analysis, &'static str> {
     let registers = chunk.registers as usize;
     let n = chunk.instructions.len();
     if n == 0 {
@@ -373,6 +586,7 @@ pub(crate) fn analyze(chunk: &Chunk) -> Result<Analysis, &'static str> {
             blocks: Vec::new(),
             block_of: Vec::new(),
             block_env: Vec::new(),
+            slot_resident: vec![false; registers],
         });
     }
 
@@ -434,6 +648,8 @@ pub(crate) fn analyze(chunk: &Chunk) -> Result<Analysis, &'static str> {
         }
     }
 
+    let live_in = compute_block_liveness(chunk, &blocks, &control_successors, registers);
+
     let entry_block = block_of[0];
     let mut block_in: Vec<Option<Vec<RegKind>>> = vec![None; m];
     let mut block_out: Vec<Vec<RegKind>> = vec![vec![RegKind::Unknown; registers]; m];
@@ -467,13 +683,20 @@ pub(crate) fn analyze(chunk: &Chunk) -> Result<Analysis, &'static str> {
                 }
                 acc
             };
-            let Some(new_in) = incoming else {
+            let Some(mut new_in) = incoming else {
                 if block_in[b].is_some() {
                     block_in[b] = None;
                     changed = true;
                 }
                 continue;
             };
+            // Pin dead-at-entry registers to `Undefined` (see
+            // `compute_block_liveness`): their kind is never observed.
+            for (register, kind) in new_in.iter_mut().enumerate() {
+                if !live_in[b][register] {
+                    *kind = RegKind::Undefined;
+                }
+            }
             let input_changed = block_in[b].as_ref() != Some(&new_in);
             let (out, trunc, end_pc) =
                 transfer_block(chunk, blocks[b].start, blocks[b].end, new_in.clone());
@@ -547,41 +770,14 @@ pub(crate) fn analyze(chunk: &Chunk) -> Result<Analysis, &'static str> {
         }
     }
 
-    let mut live_in: Vec<Vec<bool>> = vec![vec![false; registers]; n];
-    loop {
-        let mut changed = false;
-        for pc in (0..n).rev() {
-            let mut out_live = vec![false; registers];
-            for succ in pc_successors(chunk, pc) {
-                for (slot, live) in out_live.iter_mut().enumerate() {
-                    *live |= live_in[succ][slot];
-                }
-            }
-            let (uses, defs) = instruction_uses_defs(&chunk.instructions[pc], action[pc]);
-            let mut new_in = out_live;
-            for def in defs {
-                new_in[def as usize] = false;
-            }
-            for used in uses {
-                new_in[used as usize] = true;
-            }
-            if new_in != live_in[pc] {
-                live_in[pc] = new_in;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
+    let mut slot_resident = vec![false; registers];
     for pc in 0..n {
-        if !reachable[pc] || action[pc] != StepAction::Deopt {
+        if !reachable[pc] {
             continue;
         }
-        for (slot, live) in live_in[pc].iter().enumerate() {
-            if *live && non_flushable(env_at[pc][slot]) {
-                return Err("deopt point has non-flushable live register");
+        for (slot, kind) in env_at[pc].iter().enumerate() {
+            if kind.is_slot() {
+                slot_resident[slot] = true;
             }
         }
     }
@@ -592,6 +788,7 @@ pub(crate) fn analyze(chunk: &Chunk) -> Result<Analysis, &'static str> {
         blocks: new_blocks,
         block_of: new_block_of,
         block_env,
+        slot_resident,
     })
 }
 
@@ -892,12 +1089,26 @@ fn instruction_registers(instruction: &Instruction, out: &mut Vec<Register>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baojs_bytecode::Local;
+    use baojs_bytecode::{Local, UpvalueSource};
 
     #[test]
     fn reg_kind_join_placeholder_and_tag_code() {
         assert_eq!(join(RegKind::Number, RegKind::Number), RegKind::Number);
         assert_eq!(join(RegKind::Number, RegKind::Null), RegKind::Unknown);
+        assert_eq!(join(RegKind::Number, RegKind::Heap), RegKind::Heap);
+        assert_eq!(join(RegKind::StringConst(0), RegKind::Heap), RegKind::Heap);
+        assert_eq!(join(RegKind::Heap, RegKind::Unknown), RegKind::Heap);
+        assert_eq!(join(RegKind::TypeOfTag(3), RegKind::Number), RegKind::Heap);
+        assert_eq!(
+            join(RegKind::StringConst(0), RegKind::StringConst(0)),
+            RegKind::StringConst(0)
+        );
+        assert_eq!(
+            join(RegKind::StringConst(0), RegKind::StringConst(1)),
+            RegKind::Heap
+        );
+        assert_eq!(join(RegKind::Heap, RegKind::Heap), RegKind::Heap);
+        assert_eq!(join(RegKind::Unknown, RegKind::Unknown), RegKind::Unknown);
         assert!(RegKind::Undefined.placeholder().is_nan());
         assert!(RegKind::Number.placeholder().is_nan());
         assert!(RegKind::Unknown.placeholder().is_nan());
@@ -905,6 +1116,7 @@ mod tests {
         assert_eq!(RegKind::Boolean.placeholder(), 0.0);
         assert_eq!(RegKind::TypeOfTag(3).placeholder(), 0.0);
         assert_eq!(RegKind::StringConst(0).placeholder(), 0.0);
+        assert_eq!(RegKind::Heap.placeholder(), 0.0);
         assert_eq!(RegKind::Undefined.tag_code(), Some(0));
         assert_eq!(RegKind::Null.tag_code(), Some(1));
         assert_eq!(RegKind::Number.tag_code(), Some(2));
@@ -912,13 +1124,27 @@ mod tests {
         assert_eq!(RegKind::Unknown.tag_code(), None);
         assert_eq!(RegKind::TypeOfTag(2).tag_code(), None);
         assert_eq!(RegKind::StringConst(1).tag_code(), None);
+        assert_eq!(RegKind::Heap.tag_code(), None);
         assert!(RegKind::Undefined.is_numeric_like());
         assert!(RegKind::Null.is_numeric_like());
         assert!(RegKind::Number.is_numeric_like());
         assert!(RegKind::Boolean.is_numeric_like());
+        assert!(RegKind::Undefined.is_ssa());
+        assert!(RegKind::Number.is_ssa());
         assert!(!RegKind::Unknown.is_numeric_like());
         assert!(!RegKind::TypeOfTag(2).is_numeric_like());
         assert!(!RegKind::StringConst(0).is_numeric_like());
+        assert!(!RegKind::Heap.is_numeric_like());
+        assert!(!RegKind::Heap.is_ssa());
+        assert!(!RegKind::Unknown.is_ssa());
+        assert!(RegKind::StringConst(0).is_slot());
+        assert!(RegKind::Heap.is_slot());
+        assert!(RegKind::Unknown.is_slot());
+        assert!(!RegKind::Undefined.is_slot());
+        assert!(!RegKind::Null.is_slot());
+        assert!(!RegKind::Number.is_slot());
+        assert!(!RegKind::Boolean.is_slot());
+        assert!(!RegKind::TypeOfTag(2).is_slot());
     }
 
     #[test]
@@ -1005,7 +1231,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_getprop_is_deopt_point_with_flushable_kinds() {
+    fn getprop_is_native_with_heap_destination() {
         let mut chunk = Chunk::default();
         chunk.registers = 4;
         chunk.locals = vec![simple_local(0)];
@@ -1023,12 +1249,12 @@ mod tests {
             },
             Instruction::Return { src: 2 },
         ];
-        let analysis = analyze(&chunk).expect("flushable deopt point should analyze");
-        assert_eq!(analysis.action[2], StepAction::Deopt);
-        assert_eq!(analysis.action[3], StepAction::Deopt);
+        let analysis = analyze(&chunk).expect("getprop chunk should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        assert_eq!(analysis.env_at[3][2], RegKind::Heap);
+        assert!(analysis.slot_resident[2]);
         assert_eq!(analysis.blocks.len(), 1);
-        assert_eq!(analysis.blocks[0].end, 3);
-        assert_eq!(analysis.block_of[3], usize::MAX);
+        assert_eq!(analysis.blocks[0].end, 4);
     }
 
     #[test]
@@ -1145,15 +1371,32 @@ mod tests {
     }
 
     #[test]
-    fn deopt_with_live_unknown_is_rejected() {
+    fn throw_deopt_point_is_accepted_with_slot_resident_registers() {
         let mut chunk = Chunk::default();
-        chunk.registers = 4;
-        chunk.constants = vec![
-            num(1.0),
-            Constant::Undefined,
-            num(3.0),
-            Constant::String(vec![120]),
+        chunk.registers = 3;
+        chunk.constants = vec![Constant::String(vec![120])];
+        chunk.instructions = vec![
+            Instruction::Const {
+                dst: 1,
+                constant: 0,
+            },
+            Instruction::Throw { src: 1 },
+            Instruction::ReturnUndefined,
         ];
+        let analysis = analyze(&chunk).expect("throw deopt point should analyze");
+        assert_eq!(analysis.action[0], StepAction::Native);
+        assert_eq!(analysis.action[1], StepAction::Deopt);
+        assert_eq!(analysis.env_at[1][1], RegKind::StringConst(0));
+        assert_eq!(analysis.slot_resident, vec![false, true, false]);
+        assert_eq!(analysis.action[2], StepAction::Deopt);
+        assert_eq!(analysis.block_of[2], usize::MAX);
+    }
+
+    #[test]
+    fn join_of_different_numeric_like_kinds_is_slot_resident_unknown() {
+        let mut chunk = Chunk::default();
+        chunk.registers = 3;
+        chunk.constants = vec![num(1.0), Constant::Null];
         chunk.instructions = vec![
             Instruction::Const {
                 dst: 1,
@@ -1164,22 +1407,21 @@ mod tests {
                 target: 4,
             },
             Instruction::Const {
-                dst: 1,
-                constant: 1,
+                dst: 2,
+                constant: 0,
             },
             Instruction::Jump { target: 5 },
             Instruction::Const {
-                dst: 1,
-                constant: 2,
-            },
-            Instruction::GetProp {
                 dst: 2,
-                object: 1,
-                name: 3,
+                constant: 1,
             },
             Instruction::Return { src: 2 },
         ];
-        assert!(analyze(&chunk).is_err());
+        let analysis = analyze(&chunk).expect("diamond join should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        assert_eq!(analysis.env_at[5][2], RegKind::Unknown);
+        assert!(analysis.slot_resident[2]);
+        assert!(!analysis.slot_resident[1]);
     }
 
     #[test]
@@ -1203,6 +1445,7 @@ mod tests {
         assert_eq!(analysis.action[2], StepAction::Deopt);
         assert_eq!(analysis.block_of[2], usize::MAX);
         assert_eq!(analysis.env_at[2], vec![RegKind::Unknown, RegKind::Unknown]);
+        assert!(analysis.slot_resident.iter().all(|s| !*s));
     }
 
     #[test]
@@ -1232,7 +1475,7 @@ mod tests {
     }
 
     #[test]
-    fn deopt_with_live_typeof_tag_reading_after_is_rejected() {
+    fn get_global_dst_is_heap_and_slot_resident() {
         let mut chunk = Chunk::default();
         chunk.registers = 6;
         chunk.constants = vec![
@@ -1250,8 +1493,347 @@ mod tests {
                 src: 1,
             },
             Instruction::GetGlobal { dst: 3, name: 1 },
+            Instruction::Return { src: 3 },
+        ];
+        let analysis = analyze(&chunk).expect("getglobal chunk should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        assert_eq!(analysis.env_at[2][2], RegKind::TypeOfTag(3));
+        assert_eq!(analysis.env_at[3][3], RegKind::Heap);
+        assert!(analysis.slot_resident[3]);
+        assert!(!analysis.slot_resident[2]);
+    }
+
+    #[test]
+    fn string_const_slot_resident_and_add_is_heap() {
+        let mut chunk = Chunk::default();
+        chunk.registers = 4;
+        chunk.constants = vec![Constant::String(vec![97]), Constant::String(vec![98])];
+        chunk.instructions = vec![
+            Instruction::Const {
+                dst: 1,
+                constant: 0,
+            },
+            Instruction::Const {
+                dst: 2,
+                constant: 1,
+            },
+            Instruction::Binary {
+                dst: 3,
+                op: BinaryOp::Add,
+                lhs: 1,
+                rhs: 2,
+            },
+            Instruction::Return { src: 3 },
+        ];
+        let analysis = analyze(&chunk).expect("string concat chunk should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        assert_eq!(analysis.env_at[2][1], RegKind::StringConst(0));
+        assert_eq!(analysis.env_at[2][2], RegKind::StringConst(1));
+        assert_eq!(analysis.env_at[3][3], RegKind::Heap);
+        assert_eq!(analysis.slot_resident, vec![false, true, true, true]);
+    }
+
+    #[test]
+    fn call_and_prop_instructions_are_native() {
+        let mut chunk = Chunk::default();
+        chunk.registers = 16;
+        chunk.constants = vec![Constant::String(vec![120])];
+        chunk.instructions = vec![
+            Instruction::GetGlobal { dst: 0, name: 0 },
+            Instruction::GetGlobalOrUndefined { dst: 1, name: 0 },
+            Instruction::TypeOfGlobal { dst: 2, name: 0 },
+            Instruction::MakeFunction {
+                dst: 3,
+                function: 0,
+            },
+            Instruction::NewObject { dst: 4 },
+            Instruction::NewArray { dst: 5, length: 0 },
+            Instruction::GetUpvalue { dst: 6, index: 0 },
+            Instruction::GetProp {
+                dst: 7,
+                object: 4,
+                name: 0,
+            },
+            Instruction::SetProp {
+                object: 4,
+                name: 0,
+                src: 0,
+            },
+            Instruction::DefineProp {
+                object: 4,
+                name: 0,
+                src: 0,
+            },
+            Instruction::GetElem {
+                dst: 8,
+                object: 5,
+                key: 7,
+            },
+            Instruction::SetElem {
+                object: 5,
+                key: 7,
+                src: 0,
+            },
+            Instruction::ToPropertyKey { dst: 9, src: 0 },
+            Instruction::Call {
+                dst: 10,
+                function: 0,
+                args: vec![1, 2],
+            },
+            Instruction::CallMethod {
+                dst: 11,
+                function: 0,
+                this: 4,
+                args: vec![],
+            },
+            Instruction::SetUpvalue { index: 0, src: 0 },
+            Instruction::Return { src: 11 },
+        ];
+        let analysis = analyze(&chunk).expect("stage-B native set should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        for slot in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+            assert_eq!(analysis.env_at[15][slot], RegKind::Heap, "slot {slot}");
+            assert!(analysis.slot_resident[slot], "slot {slot}");
+        }
+        assert!(!analysis.slot_resident[12]);
+    }
+
+    #[test]
+    fn cell_local_store_is_native() {
+        let mut chunk = Chunk::default();
+        chunk.registers = 3;
+        chunk.locals = vec![Local {
+            slot: 0,
+            mutable: true,
+            initially_initialized: true,
+            cell: true,
+        }];
+        chunk.constants = vec![num(1.0)];
+        chunk.instructions = vec![
+            Instruction::Const {
+                dst: 1,
+                constant: 0,
+            },
+            Instruction::StoreReg { slot: 0, src: 1 },
+            Instruction::LoadReg { dst: 2, slot: 0 },
             Instruction::Return { src: 2 },
         ];
-        assert!(analyze(&chunk).is_err());
+        let analysis = analyze(&chunk).expect("cell local store should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        assert_eq!(analysis.env_at[3][2], RegKind::Heap);
+        assert_eq!(analysis.slot_resident, vec![false, false, true]);
+    }
+
+    #[test]
+    fn init_reg_and_reset_lexical_are_native() {
+        let mut chunk = Chunk::default();
+        chunk.registers = 3;
+        chunk.locals = vec![Local {
+            slot: 0,
+            mutable: true,
+            initially_initialized: false,
+            cell: true,
+        }];
+        chunk.constants = vec![num(1.0)];
+        chunk.instructions = vec![
+            Instruction::ResetLexical { slots: vec![0] },
+            Instruction::Const {
+                dst: 1,
+                constant: 0,
+            },
+            Instruction::InitReg { slot: 0, src: 1 },
+            Instruction::ReturnUndefined,
+        ];
+        let analysis = analyze(&chunk).expect("init/reset lexical should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        assert_eq!(analysis.env_at[1][0], RegKind::Undefined);
+        assert_eq!(analysis.env_at[3][0], RegKind::Number);
+        assert!(analysis.slot_resident.iter().all(|s| !*s));
+    }
+
+    #[test]
+    fn getupvalue_allowed_in_structural_ok() {
+        let mut chunk = Chunk::default();
+        chunk.registers = 1;
+        chunk.upvalues = vec![UpvalueSource::Upvalue(0)];
+        chunk.instructions = vec![
+            Instruction::GetUpvalue { dst: 0, index: 0 },
+            Instruction::Return { src: 0 },
+        ];
+        assert_eq!(structural_ok(&chunk), Ok(()));
+        let analysis = analyze(&chunk).expect("getupvalue chunk should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        assert_eq!(analysis.env_at[1][0], RegKind::Heap);
+        assert!(analysis.slot_resident[0]);
+    }
+
+    #[test]
+    fn typeof_tag_return_deopts_and_slot_binary_taints_to_heap() {
+        let mut chunk = Chunk::default();
+        chunk.registers = 6;
+        chunk.constants = vec![num(1.0), Constant::String(vec![97])];
+        chunk.instructions = vec![
+            Instruction::Const {
+                dst: 1,
+                constant: 0,
+            },
+            Instruction::Unary {
+                dst: 2,
+                op: UnaryOp::TypeOf,
+                src: 1,
+            },
+            Instruction::Return { src: 2 },
+        ];
+        let analysis = analyze(&chunk).expect("typeof return chunk should analyze");
+        assert_eq!(analysis.action[0], StepAction::Native);
+        assert_eq!(analysis.action[1], StepAction::Native);
+        assert_eq!(analysis.action[2], StepAction::Deopt);
+        assert_eq!(analysis.env_at[2][2], RegKind::TypeOfTag(3));
+        assert!(analysis.slot_resident.iter().all(|s| !*s));
+
+        let mut mixed = Chunk::default();
+        mixed.registers = 4;
+        mixed.constants = vec![num(1.0), Constant::String(vec![97])];
+        mixed.instructions = vec![
+            Instruction::Const {
+                dst: 1,
+                constant: 0,
+            },
+            Instruction::Const {
+                dst: 2,
+                constant: 1,
+            },
+            Instruction::Binary {
+                dst: 3,
+                op: BinaryOp::Add,
+                lhs: 1,
+                rhs: 2,
+            },
+            Instruction::Return { src: 3 },
+        ];
+        let analysis = analyze(&mixed).expect("mixed add chunk should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        assert_eq!(analysis.env_at[2][1], RegKind::Number);
+        assert_eq!(analysis.env_at[2][2], RegKind::StringConst(1));
+        assert_eq!(analysis.env_at[3][3], RegKind::Heap);
+        assert_eq!(analysis.slot_resident, vec![false, false, true, true]);
+    }
+
+    #[test]
+    fn slot_unary_results_are_heap_and_typeof_tag_unary_shapes() {
+        let mut chunk = Chunk::default();
+        chunk.registers = 10;
+        chunk.constants = vec![Constant::String(vec![97]), num(1.0)];
+        chunk.instructions = vec![
+            Instruction::Const {
+                dst: 1,
+                constant: 0,
+            },
+            Instruction::Unary {
+                dst: 2,
+                op: UnaryOp::Not,
+                src: 1,
+            },
+            Instruction::Unary {
+                dst: 3,
+                op: UnaryOp::Plus,
+                src: 1,
+            },
+            Instruction::Unary {
+                dst: 4,
+                op: UnaryOp::TypeOf,
+                src: 1,
+            },
+            Instruction::Const {
+                dst: 5,
+                constant: 1,
+            },
+            Instruction::Unary {
+                dst: 6,
+                op: UnaryOp::TypeOf,
+                src: 5,
+            },
+            Instruction::Unary {
+                dst: 7,
+                op: UnaryOp::Void,
+                src: 6,
+            },
+            Instruction::Unary {
+                dst: 8,
+                op: UnaryOp::Not,
+                src: 6,
+            },
+            Instruction::Unary {
+                dst: 9,
+                op: UnaryOp::TypeOf,
+                src: 6,
+            },
+            Instruction::ReturnUndefined,
+        ];
+        let analysis = analyze(&chunk).expect("unary chunk should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        assert_eq!(analysis.env_at[2][2], RegKind::Boolean);
+        assert_eq!(analysis.env_at[3][3], RegKind::Heap);
+        assert_eq!(analysis.env_at[4][4], RegKind::Heap);
+        assert_eq!(analysis.env_at[6][6], RegKind::TypeOfTag(3));
+        assert_eq!(analysis.env_at[7][7], RegKind::Undefined);
+        assert_eq!(analysis.env_at[8][8], RegKind::Boolean);
+        assert_eq!(analysis.env_at[9][9], RegKind::Heap);
+        assert!(!analysis.slot_resident[6]);
+        assert!(analysis.slot_resident[1]);
+    }
+
+    #[test]
+    fn typeof_tag_arithmetic_unary_deopts_while_not_and_typeof_are_native() {
+        let mut chunk = Chunk::default();
+        chunk.registers = 5;
+        chunk.constants = vec![num(1.0)];
+        chunk.instructions = vec![
+            Instruction::Const {
+                dst: 1,
+                constant: 0,
+            },
+            Instruction::Unary {
+                dst: 2,
+                op: UnaryOp::TypeOf,
+                src: 1,
+            },
+            Instruction::Unary {
+                dst: 3,
+                op: UnaryOp::Plus,
+                src: 2,
+            },
+            Instruction::ReturnUndefined,
+        ];
+        let analysis = analyze(&chunk).expect("typeof tag unary chunk should analyze");
+        assert_eq!(analysis.action[0], StepAction::Native);
+        assert_eq!(analysis.action[1], StepAction::Native);
+        assert_eq!(analysis.action[2], StepAction::Deopt);
+        assert_eq!(analysis.env_at[2][2], RegKind::TypeOfTag(3));
+        assert_eq!(analysis.action[3], StepAction::Deopt);
+
+        let mut not_chunk = Chunk::default();
+        not_chunk.registers = 4;
+        not_chunk.constants = vec![num(1.0)];
+        not_chunk.instructions = vec![
+            Instruction::Const {
+                dst: 1,
+                constant: 0,
+            },
+            Instruction::Unary {
+                dst: 2,
+                op: UnaryOp::TypeOf,
+                src: 1,
+            },
+            Instruction::Unary {
+                dst: 3,
+                op: UnaryOp::Not,
+                src: 2,
+            },
+            Instruction::Return { src: 3 },
+        ];
+        let analysis = analyze(&not_chunk).expect("typeof tag not chunk should analyze");
+        assert!(analysis.action.iter().all(|a| *a == StepAction::Native));
+        assert_eq!(analysis.env_at[3][3], RegKind::Boolean);
     }
 }

@@ -7,7 +7,6 @@
 //! or setter requires running bytecode.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use crate::error::JsError;
@@ -400,6 +399,10 @@ impl PropertyKey {
     }
 }
 
+/// @trace REQ-BAOJS-011 own-property table map: FxBuildHasher over `PropertyKey`
+/// (non-cryptographic hash, stage B slice B1).
+pub type PropertyMap<V> = std::collections::HashMap<PropertyKey, V, rustc_hash::FxBuildHasher>;
+
 pub type ObjectRef = Rc<RefCell<JsObject>>;
 pub type FunctionPrototypeRef = Rc<crate::value::JsFunction>;
 
@@ -568,14 +571,14 @@ pub struct PropertyAccessor {
 pub struct JsObject {
     pub kind: ObjectKind,
     pub prototype: Option<PrototypeValue>,
-    pub properties: HashMap<PropertyKey, Value>,
+    pub properties: PropertyMap<Value>,
     /// @trace REQ-BAOJS-030 insertion order of non-index own keys (strings and
     /// symbols) for §10.1.11.1 OrdinaryOwnPropertyKeys enumeration order.
     pub(crate) property_order: Vec<PropertyKey>,
     /// @trace REQ-BAOJS-014 own accessor properties. Kept separate from
     /// `properties` so every reader of the data table keeps its exact meaning.
-    pub accessors: HashMap<PropertyKey, PropertyAccessor>,
-    pub(crate) attributes: HashMap<PropertyKey, PropertyAttributes>,
+    pub accessors: PropertyMap<PropertyAccessor>,
+    pub(crate) attributes: PropertyMap<PropertyAttributes>,
     pub(crate) realm_global: Option<ObjectRef>,
     /// @trace REQ-PURE-015 the object's [[Extensible]] internal slot
     /// (§10.1). Every constructor below creates an extensible object; the
@@ -594,10 +597,10 @@ impl Default for JsObject {
         Self {
             kind: ObjectKind::Ordinary,
             prototype: None,
-            properties: HashMap::new(),
+            properties: PropertyMap::default(),
             property_order: Vec::new(),
-            accessors: HashMap::new(),
-            attributes: HashMap::new(),
+            accessors: PropertyMap::default(),
+            attributes: PropertyMap::default(),
             realm_global: None,
             extensible: true,
             collection: None,
@@ -622,10 +625,10 @@ impl JsObject {
         Rc::new(RefCell::new(Self {
             kind: ObjectKind::Ordinary,
             prototype,
-            properties: HashMap::new(),
+            properties: PropertyMap::default(),
             property_order: Vec::new(),
-            accessors: HashMap::new(),
-            attributes: HashMap::new(),
+            accessors: PropertyMap::default(),
+            attributes: PropertyMap::default(),
             realm_global: None,
             extensible: true,
             collection: None,
@@ -641,10 +644,10 @@ impl JsObject {
         Rc::new(RefCell::new(Self {
             kind: ObjectKind::Ordinary,
             prototype: prototype.map(PrototypeValue::Object),
-            properties: HashMap::new(),
+            properties: PropertyMap::default(),
             property_order: Vec::new(),
-            accessors: HashMap::new(),
-            attributes: HashMap::new(),
+            accessors: PropertyMap::default(),
+            attributes: PropertyMap::default(),
             realm_global: None,
             extensible: true,
             collection: Some(collection),
@@ -658,10 +661,10 @@ impl JsObject {
         Rc::new(RefCell::new(Self {
             kind: ObjectKind::HostApi,
             prototype: None,
-            properties: HashMap::new(),
+            properties: PropertyMap::default(),
             property_order: Vec::new(),
-            accessors: HashMap::new(),
-            attributes: HashMap::new(),
+            accessors: PropertyMap::default(),
+            attributes: PropertyMap::default(),
             realm_global: None,
             extensible: true,
             collection: None,
@@ -672,10 +675,10 @@ impl JsObject {
         Rc::new(RefCell::new(Self {
             kind: ObjectKind::Array(vec![None; length as usize]),
             prototype: None,
-            properties: HashMap::new(),
+            properties: PropertyMap::default(),
             property_order: Vec::new(),
-            accessors: HashMap::new(),
-            attributes: HashMap::new(),
+            accessors: PropertyMap::default(),
+            attributes: PropertyMap::default(),
             realm_global: None,
             extensible: true,
             collection: None,
@@ -693,10 +696,10 @@ impl JsObject {
         Rc::new(RefCell::new(Self {
             kind: ObjectKind::Arguments { values, mapped },
             prototype: prototype.map(PrototypeValue::Object),
-            properties: HashMap::new(),
+            properties: PropertyMap::default(),
             property_order: Vec::new(),
-            accessors: HashMap::new(),
-            attributes: HashMap::new(),
+            accessors: PropertyMap::default(),
+            attributes: PropertyMap::default(),
             realm_global: None,
             extensible: true,
             collection: None,
