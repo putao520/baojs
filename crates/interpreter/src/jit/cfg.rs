@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use baojs_bytecode::{BinaryOp, Chunk, Constant, Instruction, Register, UnaryOp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegKind {
+pub(crate) enum RegKind {
     Undefined,
     Null,
     Number,
@@ -73,7 +73,7 @@ pub(crate) fn join(a: RegKind, b: RegKind) -> RegKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepAction {
+pub(crate) enum StepAction {
     Native,
     Deopt,
 }
@@ -576,7 +576,7 @@ fn block_control_successors(
     control
 }
 
-pub fn analyze(chunk: &Chunk) -> Result<Analysis, &'static str> {
+pub(crate) fn analyze(chunk: &Chunk) -> Result<Analysis, &'static str> {
     let registers = chunk.registers as usize;
     let n = chunk.instructions.len();
     if n == 0 {
