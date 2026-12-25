@@ -1,0 +1,26 @@
+# Tasks (jit-stage-c-perf-architecture)
+
+## 1. W-P0 — 整数 `%` 快路径（compare-branch 线）
+
+- [ ] 1.1 REQ-BAOJS-042 / REQ-BAOJS-011 — `crates/interpreter/src/jit/compiler.rs`：`lower_binary` 的 `BinaryOp::Rem` 生成整数快路径（两操作数 `fcvt` 往返守卫 `trunc(x)==x && |x|<2^31` → `srem` → `fcvt_from_sint`；守卫失败回落 `jit_helper_rem`）。文件域：`jit/compiler.rs`。验收：`jit_differential` 的 `to_int32_boundaries_match_interpreter`（`5%2`、`-5%2` 等）+ 新增 `1e10 % 3`、`-2.5 % 2`、`NaN`、`Infinity` 差分用例全绿；rustfmt RC=0。
+
+## 2. W-P1 — 薄 fast-call + 调用点 IC（fib-recursion、function-calls 线）
+
+- [ ] 2.1 REQ-BAOJS-042 / REQ-BAOJS-011 — `crates/interpreter/src/jit/helpers.rs` + `vm.rs`：`jit_helper_call`/`jit_helper_call_method` 去掉 `read_call_args` 的 `Vec::with_capacity` 分配（改用调用方栈传递的槽位数组）；`run_jit_fast_call` 复用预尺寸 spare 寄存器数组不做 resize；callee `JitCode` entry 指针按 (program_ptr, index) 缓存于调用点。文件域：`jit/helpers.rs`、`vm.rs`。验收：`jit_differential` 27/27 + `stage_b_fib_recursion_runs_native`、`stage_b_function_calls_run_native` 保持绿；farm `--bench-wrapped --jit-threshold 0` fib/function-calls ns/op 显著下降（目标 ≤49/≤36 ns/call，实测记录入报告）。
+
+## 3. W-P2 — shape 模型 + epoch + 内联缓存 IC（object-property 线）
+
+- [ ] 3.1 REQ-BAOJS-042 / REQ-PURE-015 — 新建 `crates/interpreter/src/shape.rs`（`ShapeRef`/`Shape`/全局 `ShapeEpoch`/transition 表 + shape 测试）；`object.rs` 的 `JsObject` 增 `shape: ShapeRef` + 内联槽/butterfly；`value.rs` 访问器；`gc.rs` `GcTrace` 对 inline slots/butterfly 的 Value 边登记；`lib.rs` 注册模块。文件域：`shape.rs`、`object.rs`、`value.rs`、`gc.rs`、`lib.rs`。验收：shape 单元测试（transition/去重/epoch 递增）+ GC trace 测试 + soak 零泄漏；既有全量 lib 测试零回归；rustfmt RC=0。
+- [ ] 3.2 REQ-BAOJS-042 / REQ-BAOJS-011 — `jit/mod.rs` 的 `JitCode` 增 IC 槽（`Vec<Cell<(epoch, shape_id, offset)>>`）；`jit/compiler.rs` 的 `GetProp/SetProp` 编译路径消费 IC 槽；`jit/helpers.rs` 的 `get_prop`/`set_prop` 慢路径学习并写回 IC 槽；epoch 失配→miss→慢路径。文件域：`jit/mod.rs`、`jit/compiler.rs`、`jit/helpers.rs`。验收：新增 `jit_differential` 差分用例（多形状对象、属性增删、`Object.defineProperty`/`delete`、原型链修改、getter/Proxy 不得命中 IC）全绿；`stage_b_object_property_runs_native` 绿；farm object-property ns/op 下降。
+
+## 4. W-P3 — 数组元素 fast path（array-index 线）
+
+- [ ] 4.1 REQ-BAOJS-042 / REQ-BAOJS-011 — `jit/helpers.rs`（+ `object.rs` 如需）的数组元素读/写薄 helper（`ObjectKind::Array` 索引访问绕开 `PropertyKey` 构造与哈希查找，保持 hole/length/prototype 语义，非匹配回落）；`jit/compiler.rs` 的 `GetElem/SetElem` 消费。文件域：`jit/helpers.rs`、`jit/compiler.rs`。验收：`stage_b_array_index_runs_native` 绿 + 新增 hole/越界/length 差分用例；farm array-index ns/op 下降。
+
+## 5. W-P4 — 字符串 concat 优化（string-concat 线）
+
+- [ ] 5.1 REQ-BAOJS-042 / REQ-BAOJS-011 — `crates/interpreter/src/string.rs`：`JsString::concat` 对唯一持有（`Rc::strong_count == 1`）的 rope 尾部 flat 缓冲就地 append（容量允许时）或短字面量驻留表；`jit/helpers.rs` 的 `add` 消费。文件域：`string.rs`、`jit/helpers.rs`。验收：`stage_b_string_concat_runs_native`（200 次循环 `"ab"` 拼接结果 `"ab"*200`）绿 + 字符串差分用例；farm string-concat ns/op 下降。
+
+## 6. 验收收口（farm V 单路）
+
+- [ ] 6.1 REQ-BAOJS-042 / REQ-BAOJS-018 — farm 单路 V：`BUILD_RC=0 JIT_TESTS_RC=0 ORACLE_TESTS_RC=0 BENCH_WRAPPED_RC=0 BENCH_WRAPPED_JIT_RC=0 ORACLE_WRAPPED_RC=0 ORACLE_WRAPPED_JIT_RC=0`；`baojs-bench-ratio-wrapped-jit0.jsonl` 16 行全 `gate_pass:true`；全量 `baojs-interpreter` 测试 + soak 零泄漏；rustfmt clean；无既有线回退 >5%。报告 `docs/bench-parity-jit-stage-c-2026-12-25.md`；`tasks.md` 6.2 勾选（仅在 6.1 全绿后）；commit + push（REQ-BAOJS-042 / REQ-BAOJS-011 / REQ-BAOJS-018）。

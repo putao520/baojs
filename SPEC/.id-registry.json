@@ -25,7 +25,7 @@
     "REQ": {
       "domains": {
         "BAOJS": {
-          "nextN": 42,
+          "nextN": 43,
           "allocated": [
             1,
             2,
@@ -64,7 +64,8 @@
             38,
             39,
             40,
-            41
+            41,
+            42
           ],
           "deleted": [
             22,
