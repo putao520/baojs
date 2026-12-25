@@ -1502,7 +1502,9 @@ pub unsafe extern "C" fn jit_helper_define_prop(
         borrowed.property_order.push(key.clone());
     }
     borrowed.set_data_entry(key.clone(), value);
-    borrowed.attributes.insert(key, PropertyAttributes::ordinary());
+    borrowed
+        .attributes
+        .insert(key, PropertyAttributes::ordinary());
     HelperStatus::Ok as i32
 }
 
@@ -1759,6 +1761,9 @@ pub unsafe extern "C" fn jit_helper_set_elem_array(
     let Value::Object(object) = (unsafe { &*registers.add(object_slot) }) else {
         return HelperStatus::Deopt as i32;
     };
+    let Value::Object(object) = (unsafe { &*registers.add(object_slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
     let mut borrowed = object.borrow_mut();
     if borrowed.collection.is_some() || !borrowed.extensible {
         return HelperStatus::Deopt as i32;
@@ -1769,15 +1774,11 @@ pub unsafe extern "C" fn jit_helper_set_elem_array(
     if elements.len() < index + 1 {
         elements.resize(index + 1, None);
     }
-    let value = unsafe { slot_clone(registers, src_slot) };
-    drop(borrowed);
-    // Write barrier: the array now owns `value`.
+    // Write barrier: the array now owns `value`; clone before mutating the
+    // element slot so the `RefMut` is not re-borrowed while `value` lives.
     let obj_val = unsafe { slot_clone(registers, object_slot) };
+    let value = unsafe { slot_clone(registers, src_slot) };
     gc::note_edge(&obj_val, &value);
-    let mut borrowed = object.borrow_mut();
-    let ObjectKind::Array(elements) = &mut borrowed.kind else {
-        return HelperStatus::Deopt as i32;
-    };
     elements[index] = Some(value);
     HelperStatus::Ok as i32
 }
