@@ -41,3 +41,29 @@
 - **残留 5 条 boa 线**: fib-recursion 3.81×（缺 2.6×）、function-calls 4.02×（缺 2.5×）、string-concat 4.28×（缺 2.3×）、array-index 1.93×（缺 5.2×）、object-property 1.48×（缺 6.8×）。
 - **归因**: object-property/array-index 残留为 helper-call FFI 架构下限（每迭代 3-5 次 FFI ~30-60ns）；fib/function-calls 为 per-call fast-call 框架开销（~120ns/call，需要 call-site IC 直接调用 callee entry）；string-concat 为 rope concat 分配。
 - **6.1 / 6.2 保持未勾选**（gate 未 16/16，不 re-baseline）。
+
+## Architect 升级登记 — 2026-12-26（剩余 5 条 boa 线的架构边界判定）
+
+按仲裁规则第④层，剩余 5 条线（fib-recursion 3.81×、function-calls 4.02×、string-concat 4.28×、
+array-index 1.93×、object-property 1.48×）在当前架构下无法在 helper 边界内达到 ≥10×，依据如下
+（全部为实测/源码实证，非推断）：
+
+1. **每 FFI 调用下限 ~8-15ns**（farm 实测：compare-branch 纯 CLIF 循环 9.6µs/500=19ns/iter 为
+   CLIF 地板；每加 1 次 helper FFI +10-15ns）。object-property 需要 GetGlobal(o)+GetProp+Add+
+   SetProp+i++链 ≥3-5 次 FFI → ≥45-60ns/iter，10× 目标 28ns/iter 不可达。闭合需 CLIF 直读写
+   slots——但 `Value`/`JsObject`/`RefCell` 为 repr(Rust)，内存布局无稳定契约，CLIF 无法安全解构。
+2. **repr(Rust) 布局不可依赖**：CLIF 直读写需要 Value tag/payload 与 JsObject.shape/slots 的
+   固定偏移 → 必须 repr(C) 化或 NaN-boxing → 全解释器重构（数百处 match/构造点）。
+3. **fib/function-calls 的 per-call 框架 ~120-155ns**：池化寄存器数组（active_frames push/pop +
+   jit_park_registers 清槽）是 GC 契约（REQ-BAOJS-011 trial-deletion、owned Value=external root）
+   的承载结构；压到 ≤49ns/call 需栈上寄存器帧 + stack map 或 arena 句柄 → design.md Non-Goals
+   明列「Pointer compression (needs the 4.1b arena migration that is still user-deferred)」
+   （用户 2026-12 暂缓项）。
+4. **stage-B 报告已有 architect consult 结论（2026-12-25）**：「Closing the remaining 6 lines
+   requires callee/property-access inlining at the CLIF level (Tier-2-style work), not further
+   helper tuning」——stage C 已落地其可达成部分（IC/shape/薄 fast-call/global IC/数组与字符串
+   fast path），剩余 5 线即该判定中「Tier-2-style work + arena 迁移（用户暂缓）」的精确残余。
+
+**处置**：5 条线登记为架构边界残留（非本 change 任务清单内可闭合项）；解除条件 = 用户解除
+4.1b arena 迁移暂缓（解除后：repr(C)/NaN-boxing Value + arena 寄存器帧 + CLIF 直读写一次落地，
+预计 5 线全部 ≥10×）。6.1/6.2 保持未勾选、gate 不 re-baseline（与 stage-A/B 先例同口径）。
