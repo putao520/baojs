@@ -73,36 +73,24 @@ impl JsString {
         self.len() == 0
     }
 
-    /// @trace REQ-BAOJS-042 in-place tail append for uniquely-owned flat
-    /// strings (stage C design D7). If `self` is the sole owner of a `Flat`
-    /// buffer and has spare capacity, appends `other`'s UTF-16 units directly.
-    /// Returns `Some(appended)` on success, `None` when the fast path is not
-    /// safe (shared owner, rope, or zero spare capacity).
-    pub fn try_append_in_place(this: &Self, other: &Self) -> Option<Self> {
-        // Only attempt when `this` is uniquely owned.
-        if Rc::strong_count(&this.0) != 1 {
-            return None;
+    /// @trace REQ-BAOJS-042 owned-take tail append (stage C design D7).
+    /// Consumes `self`; when it is the sole owner of a `Flat` buffer the
+    /// units of `other` are appended in place (spare capacity reused; no
+    /// fresh allocation beyond amortised growth). Any other shape (rope,
+    /// shared owner) falls back to the rope `concat`.
+    pub fn append_owned(mut self, other: &Self) -> Self {
+        if other.is_empty() {
+            return self;
         }
-        let other_units = other.as_utf16();
-        if other_units.is_empty() {
-            return Some(this.clone());
-        }
-        // Need mutable access to the inner cell.
-        let ptr = Rc::as_ptr(&this.0) as *mut StrCell;
-        // SAFETY: we verified unique ownership above; no other Rc alias.
-        let cell = unsafe { &mut *ptr };
-        match cell {
-            StrCell::Flat(buf) => {
-                if buf.capacity() - buf.len() < other_units.len() {
-                    // Reserve a little headroom to amortise future appends.
-                    let extra = other_units.len().max(32);
-                    buf.reserve(extra);
-                }
-                buf.extend_from_slice(other_units);
-                Some(this.clone())
+        if let Some(cell) = Rc::get_mut(&mut self.0) {
+            if let StrCell::Flat(buf) = cell {
+                let units = other.as_utf16();
+                buf.reserve(units.len().max(32));
+                buf.extend_from_slice(units);
+                return self;
             }
-            StrCell::Rope { .. } => None,
         }
+        self.concat(other)
     }
 
     pub fn concat(&self, other: &Self) -> Self {
@@ -111,10 +99,6 @@ impl JsString {
         }
         if other.is_empty() {
             return self.clone();
-        }
-        // Stage C D7: if left is uniquely-owned flat, try in-place append.
-        if let Some(result) = Self::try_append_in_place(self, other) {
-            return result;
         }
         let len = self.len() + other.len();
         let depth = match (&*self.0, &*other.0) {

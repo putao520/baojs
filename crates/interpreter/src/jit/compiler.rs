@@ -279,95 +279,106 @@ use PType::{F64 as PF64, I32 as PI32, Ptr as PPtr};
 /// order is the CLIF call order and matches the Rust signature order of
 /// `jit_helper_<name>` in [`crate::jit::helpers`] exactly (single source; a
 /// mismatch fails at link/finalize time, never silently).
-static HELPERS: &[(&str, &[PType], Option<PType>)] = &[
-    ("check_entry", &[PPtr, PPtr], Some(PI32)),
-    ("check_entry_params", &[PPtr, PPtr, PPtr], Some(PI32)),
-    ("param_number", &[PPtr, PPtr], Some(PF64)),
-    ("box_number", &[PPtr, PF64], None),
-    ("box_boolean", &[PPtr, PI32], None),
-    ("box_null", &[PPtr], None),
-    ("box_undefined", &[PPtr], None),
-    ("to_int32", &[PF64], Some(PI32)),
-    ("rem", &[PF64, PF64], Some(PF64)),
-    ("pow", &[PF64, PF64], Some(PF64)),
-    ("bit_and", &[PF64, PF64], Some(PF64)),
-    ("bit_or", &[PF64, PF64], Some(PF64)),
-    ("bit_xor", &[PF64, PF64], Some(PF64)),
-    ("shl", &[PF64, PF64], Some(PF64)),
-    ("shr", &[PF64, PF64], Some(PF64)),
-    ("ushr", &[PF64, PF64], Some(PF64)),
-    ("set_register", &[PPtr, PPtr, PF64, PI32], None),
-    ("deopt", &[PI32, PI32], Some(PI32)),
-    ("slot_copy", &[PPtr, PPtr, PPtr], None),
-    ("set_const", &[PPtr, PPtr, PPtr, PPtr], None),
-    ("truthy", &[PPtr, PPtr], Some(PI32)),
-    ("return_slot", &[PPtr, PPtr, PPtr], None),
-    ("set_register_typeof", &[PPtr, PPtr, PI32], None),
-    ("box_slot_number", &[PPtr, PPtr, PF64], None),
-    ("get_upvalue", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("set_upvalue", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("cell_load", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("cell_store", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("cell_init", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("cell_to_number", &[PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("slot_to_number", &[PPtr, PPtr, PPtr], Some(PI32)),
+static HELPERS: &[(&str, &[PType], &[PType])] = &[
+    ("check_entry", &[PPtr, PPtr], &[PI32]),
+    ("check_entry_params", &[PPtr, PPtr, PPtr], &[PI32]),
+    ("param_number", &[PPtr, PPtr], &[PF64]),
+    ("box_number", &[PPtr, PF64], &[]),
+    ("box_boolean", &[PPtr, PI32], &[]),
+    ("box_null", &[PPtr], &[]),
+    ("box_undefined", &[PPtr], &[]),
+    ("to_int32", &[PF64], &[PI32]),
+    ("rem", &[PF64, PF64], &[PF64]),
+    ("pow", &[PF64, PF64], &[PF64]),
+    ("bit_and", &[PF64, PF64], &[PF64]),
+    ("bit_or", &[PF64, PF64], &[PF64]),
+    ("bit_xor", &[PF64, PF64], &[PF64]),
+    ("shl", &[PF64, PF64], &[PF64]),
+    ("shr", &[PF64, PF64], &[PF64]),
+    ("ushr", &[PF64, PF64], &[PF64]),
+    ("set_register", &[PPtr, PPtr, PF64, PI32], &[]),
+    ("deopt", &[PI32, PI32], &[PI32]),
+    ("slot_copy", &[PPtr, PPtr, PPtr], &[]),
+    ("set_const", &[PPtr, PPtr, PPtr, PPtr], &[]),
+    ("truthy", &[PPtr, PPtr], &[PI32]),
+    ("return_slot", &[PPtr, PPtr, PPtr], &[]),
+    ("set_register_typeof", &[PPtr, PPtr, PI32], &[]),
+    ("box_slot_number", &[PPtr, PPtr, PF64], &[]),
+    ("get_upvalue", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("set_upvalue", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("cell_load", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("cell_store", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("cell_init", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("cell_to_number", &[PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("slot_to_number", &[PPtr, PPtr, PPtr], &[PI32]),
     (
         "reset_lexical",
         &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
-        Some(PI32),
+        &[PI32],
     ),
-    ("local_init", &[PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("local_initialized", &[PPtr, PPtr], Some(PI32)),
-    ("box_typeof", &[PPtr, PI32], None),
-    ("slot_to_f64", &[PPtr, PPtr, PI32, PPtr], Some(PI32)),
-    ("get_global", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("local_init", &[PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("local_initialized", &[PPtr, PPtr], &[PI32]),
+    ("box_typeof", &[PPtr, PI32], &[]),
+    ("slot_to_f64", &[PPtr, PPtr, PI32, PPtr], &[PI32]),
+    ("get_global", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
     (
         "get_global_or_undefined",
         &[PPtr, PPtr, PPtr, PPtr, PPtr],
-        Some(PI32),
+        &[PI32],
     ),
-    ("typeof_global", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("make_function", &[PPtr, PPtr, PPtr, PI32], Some(PI32)),
-    ("new_object", &[PPtr, PPtr, PPtr], Some(PI32)),
-    ("new_array", &[PPtr, PPtr, PPtr, PI32], Some(PI32)),
-    (
-        "get_prop",
-        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
-        Some(PI32),
-    ),
-    (
-        "set_prop",
-        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
-        Some(PI32),
-    ),
+    ("typeof_global", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("make_function", &[PPtr, PPtr, PPtr, PI32], &[PI32]),
+    ("new_object", &[PPtr, PPtr, PPtr], &[PI32]),
+    ("new_array", &[PPtr, PPtr, PPtr, PI32], &[PI32]),
+    ("get_prop", &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("set_prop", &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
     (
         "define_prop",
         &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
-        Some(PI32),
+        &[PI32],
     ),
     (
         "get_prop_ic",
         &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
-        Some(PI32),
+        &[PI32],
     ),
     (
         "set_prop_ic",
         &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
-        Some(PI32),
+        &[PI32],
     ),
-    ("get_elem", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("set_elem", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("get_elem_array", &[PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("set_elem_array", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("to_property_key", &[PPtr, PPtr, PPtr], Some(PI32)),
-    ("add", &[PPtr, PPtr, PPtr, PPtr], Some(PI32)),
-    ("binary", &[PPtr, PPtr, PI32, PPtr, PPtr], Some(PI32)),
-    ("unary", &[PPtr, PPtr, PI32, PPtr], Some(PI32)),
-    ("call", &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("get_elem", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("set_elem", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("get_elem_array", &[PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("set_elem_array", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("to_property_key", &[PPtr, PPtr, PPtr], &[PI32]),
+    ("add", &[PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    ("binary", &[PPtr, PPtr, PI32, PPtr, PPtr], &[PI32]),
+    ("unary", &[PPtr, PPtr, PI32, PPtr], &[PI32]),
+    ("ic_read_number", &[PPtr, PPtr, PPtr], &[PI32, PF64]),
+    ("ic_write_number", &[PPtr, PPtr, PPtr, PF64], &[PI32]),
+    ("array_read_number", &[PPtr, PPtr, PF64], &[PI32, PF64]),
+    ("array_length", &[PPtr, PPtr], &[PI32, PF64]),
+    (
+        "array_write_number",
+        &[PPtr, PPtr, PPtr, PF64, PF64],
+        &[PI32],
+    ),
+    (
+        "get_global_number",
+        &[PPtr, PPtr, PPtr, PPtr],
+        &[PI32, PF64],
+    ),
+    (
+        "set_global_number",
+        &[PPtr, PPtr, PPtr, PPtr, PF64],
+        &[PI32],
+    ),
+    ("call", &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
     (
         "call_method",
         &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
-        Some(PI32),
+        &[PI32],
     ),
 ];
 
@@ -436,6 +447,13 @@ fn helper_address(name: &str) -> *const u8 {
         "set_elem" => helper_fns::jit_helper_set_elem as *const () as *const u8,
         "to_property_key" => helper_fns::jit_helper_to_property_key as *const () as *const u8,
         "add" => helper_fns::jit_helper_add as *const () as *const u8,
+        "ic_read_number" => helper_fns::jit_helper_ic_read_number as *const () as *const u8,
+        "ic_write_number" => helper_fns::jit_helper_ic_write_number as *const () as *const u8,
+        "array_read_number" => helper_fns::jit_helper_array_read_number as *const () as *const u8,
+        "array_length" => helper_fns::jit_helper_array_length as *const () as *const u8,
+        "array_write_number" => helper_fns::jit_helper_array_write_number as *const () as *const u8,
+        "get_global_number" => helper_fns::jit_helper_get_global_number as *const () as *const u8,
+        "set_global_number" => helper_fns::jit_helper_set_global_number as *const () as *const u8,
         "binary" => helper_fns::jit_helper_binary as *const () as *const u8,
         "unary" => helper_fns::jit_helper_unary as *const () as *const u8,
         "call" => helper_fns::jit_helper_call as *const () as *const u8,
@@ -448,7 +466,7 @@ fn helper_address(name: &str) -> *const u8 {
 fn helper_signature(
     module: &JITModule,
     params: &[PType],
-    ret: Option<PType>,
+    rets: &[PType],
 ) -> cranelift_codegen::ir::Signature {
     let pointer = module.target_config().pointer_type();
     let mut signature = module.make_signature();
@@ -460,7 +478,7 @@ fn helper_signature(
         };
         signature.params.push(AbiParam::new(ty));
     }
-    if let Some(ret) = ret {
+    for ret in rets {
         let ty = match ret {
             PType::Ptr => pointer,
             PType::I32 => types::I32,
@@ -522,8 +540,8 @@ impl JitCompiler {
         }
         let mut module = JITModule::new(jit_builder);
         let mut ids = HashMap::new();
-        for (name, params, ret) in HELPERS {
-            let signature = helper_signature(&module, params, *ret);
+        for (name, params, rets) in HELPERS {
+            let signature = helper_signature(&module, params, rets);
             let id = module
                 .declare_function(&helper_symbol(name), Linkage::Import, &signature)
                 .map_err(|error| JitCompileError::Module(error.to_string()))?;
@@ -566,7 +584,9 @@ impl JitCompiler {
             .filter(|instruction| {
                 matches!(
                     instruction,
-                    Instruction::GetProp { .. } | Instruction::SetProp { .. }
+                    Instruction::GetGlobal { .. }
+                        | Instruction::GetProp { .. }
+                        | Instruction::SetProp { .. }
                 )
             })
             .count();
@@ -1516,14 +1536,58 @@ fn lower_native(
             builder.ins().return_(&[zero]);
             Ok(true)
         }
-        Instruction::GetGlobal { dst, name }
-        | Instruction::GetGlobalOrUndefined { dst, name }
+        Instruction::GetGlobal { dst, name } => {
+            let name_idx = slot_i(builder, pointer_type, *name as usize);
+            let dst_slot = ctx.slot(builder, *dst);
+            let site = ctx.ic_next.get();
+            ctx.ic_next.set(site + 1);
+            let ic_addr = ctx.ic_base + site * std::mem::size_of::<std::cell::Cell<IcEntry>>();
+            let ic_ptr = builder.ins().iconst(pointer_type, ic_addr as i64);
+            let fast_call = builder.ins().call(
+                ctx.refs.get("get_global_number"),
+                &[ctx.vm_param, ctx.constants_param, name_idx, ic_ptr],
+            );
+            let fast_status = builder.inst_results(fast_call)[0];
+            let fast_value = builder.inst_results(fast_call)[1];
+            let zero_status = iconst_i32(builder, 0);
+            let ok = builder.ins().icmp(IntCC::Equal, fast_status, zero_status);
+            let ok_block = builder.create_block();
+            let miss_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder.ins().brif(ok, ok_block, &[], miss_block, &[]);
+            builder.switch_to_block(ok_block);
+            builder.def_var(ctx.vars[*dst as usize], fast_value);
+            let tag = RegKind::Number.tag_code().expect("number tag");
+            let tag_const = iconst_i32(builder, tag);
+            builder.ins().call(
+                ctx.refs.get("set_register"),
+                &[ctx.registers_param, dst_slot, fast_value, tag_const],
+            );
+            builder.ins().jump(done_block, &[]);
+            builder.switch_to_block(miss_block);
+            let call = builder.ins().call(
+                ctx.refs.get("get_global"),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    dst_slot,
+                    ctx.constants_param,
+                    name_idx,
+                ],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            builder.ins().jump(done_block, &[]);
+            builder.switch_to_block(done_block);
+            Ok(false)
+        }
+        Instruction::GetGlobalOrUndefined { dst, name }
         | Instruction::TypeOfGlobal { dst, name } => {
-            let helper: &'static str = match instruction {
-                Instruction::GetGlobal { .. } => "get_global",
-                Instruction::GetGlobalOrUndefined { .. } => "get_global_or_undefined",
-                _ => "typeof_global",
-            };
+            let helper: &'static str =
+                if matches!(instruction, Instruction::GetGlobalOrUndefined { .. }) {
+                    "get_global_or_undefined"
+                } else {
+                    "typeof_global"
+                };
             let name_idx = slot_i(builder, pointer_type, *name as usize);
             let dst_slot = ctx.slot(builder, *dst);
             let call = builder.ins().call(
@@ -1639,27 +1703,90 @@ fn lower_native(
         }
         Instruction::GetElem { dst, object, key } => {
             ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
+            let object_slot = ctx.slot(builder, *object);
+            let key_kind = env[*key as usize];
+            let done_block = builder.create_block();
+
+            // Stage C D5: `a.length` with a statically-constant "length" key on
+            // an Array receiver (the workhorse shape of every loop bound).
+            let mut length_fast_done = false;
+            if !key_kind.is_numeric_like() {
+                if let RegKind::StringConst(key_index) = key_kind {
+                    let is_length_key = matches!(
+                        chunk.constants.get(key_index as usize),
+                        Some(Constant::String(bytes)) if *bytes == vec![b'l' as u16, b'e' as u16, b'n' as u16, b'g' as u16, b't' as u16, b'h' as u16]
+                    );
+                    if is_length_key {
+                        let len_call = builder.ins().call(
+                            ctx.refs.get("array_length"),
+                            &[ctx.registers_param, object_slot],
+                        );
+                        let len_status = builder.inst_results(len_call)[0];
+                        let len_value = builder.inst_results(len_call)[1];
+                        let zero_status = iconst_i32(builder, 0);
+                        let ok = builder.ins().icmp(IntCC::Equal, len_status, zero_status);
+                        let ok_block = builder.create_block();
+                        let miss_block = builder.create_block();
+                        builder.ins().brif(ok, ok_block, &[], miss_block, &[]);
+                        builder.switch_to_block(ok_block);
+                        builder.def_var(ctx.vars[*dst as usize], len_value);
+                        let dst_slot = ctx.slot(builder, *dst);
+                        let tag_const =
+                            iconst_i32(builder, RegKind::Number.tag_code().expect("number tag"));
+                        builder.ins().call(
+                            ctx.refs.get("set_register"),
+                            &[ctx.registers_param, dst_slot, len_value, tag_const],
+                        );
+                        builder.ins().jump(done_block, &[]);
+                        builder.switch_to_block(miss_block);
+                        length_fast_done = true;
+                    }
+                }
+            }
+
+            // Stage C D5: numeric key fast path — f64 flows straight in (no key
+            // slot materialisation / set_register for the index).
+            if key_kind.is_numeric_like() {
+                let key_value = builder.use_var(ctx.vars[*key as usize]);
+                let fast_call = builder.ins().call(
+                    ctx.refs.get("array_read_number"),
+                    &[ctx.registers_param, object_slot, key_value],
+                );
+                let fast_status = builder.inst_results(fast_call)[0];
+                let fast_value = builder.inst_results(fast_call)[1];
+                let zero_status = iconst_i32(builder, 0);
+                let ok = builder.ins().icmp(IntCC::Equal, fast_status, zero_status);
+                let ok_block = builder.create_block();
+                let miss_block = builder.create_block();
+                builder.ins().brif(ok, ok_block, &[], miss_block, &[]);
+                builder.switch_to_block(ok_block);
+                builder.def_var(ctx.vars[*dst as usize], fast_value);
+                let dst_slot = ctx.slot(builder, *dst);
+                let tag_const =
+                    iconst_i32(builder, RegKind::Number.tag_code().expect("number tag"));
+                builder.ins().call(
+                    ctx.refs.get("set_register"),
+                    &[ctx.registers_param, dst_slot, fast_value, tag_const],
+                );
+                builder.ins().jump(done_block, &[]);
+                builder.switch_to_block(miss_block);
+            }
+
             ensure_in_slot_raw(builder, ctx, *key, env[*key as usize]);
             let dst_slot = ctx.slot(builder, *dst);
-            let object_slot = ctx.slot(builder, *object);
             let key_slot = ctx.slot(builder, *key);
-            // Stage C D5: array-element specialization first (thin helper, no
-            // PropertyKey construction); the ordinary element path remains the
-            // fallthrough for every non-array receiver or key.
             let array_call = builder.ins().call(
                 ctx.refs.get("get_elem_array"),
                 &[ctx.registers_param, dst_slot, object_slot, key_slot],
             );
             let array_status = builder.inst_results(array_call)[0];
             let zero_status = iconst_i32(builder, 0);
-            let array_ok = builder
-                .ins()
-                .icmp(IntCC::Equal, array_status, zero_status);
+            let array_ok = builder.ins().icmp(IntCC::Equal, array_status, zero_status);
             let generic_block = builder.create_block();
-            let done_block = builder.create_block();
+            let next_block = builder.create_block();
             builder
                 .ins()
-                .brif(array_ok, done_block, &[], generic_block, &[]);
+                .brif(array_ok, next_block, &[], generic_block, &[]);
             builder.switch_to_block(generic_block);
             let call = builder.ins().call(
                 ctx.refs.get("get_elem"),
@@ -1672,20 +1799,49 @@ fn lower_native(
                 ],
             );
             finish_fallible(builder, ctx, pc, call);
+            builder.ins().jump(next_block, &[]);
+            builder.switch_to_block(next_block);
             builder.ins().jump(done_block, &[]);
             builder.switch_to_block(done_block);
             Ok(false)
         }
         Instruction::SetElem { object, key, src } => {
             ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
+            let object_slot = ctx.slot(builder, *object);
+            let done_block = builder.create_block();
+            // Stage C D5: when key and src are statically-Number SSA registers
+            // the f64s flow straight into the array-number writer (no slot
+            // materialisation, no set_register for either operand). A Number
+            // store carries no Rc edge, so no barrier is needed on this path.
+            if matches!(env[*key as usize], RegKind::Number)
+                && matches!(env[*src as usize], RegKind::Number)
+            {
+                let key_value = builder.use_var(ctx.vars[*key as usize]);
+                let src_value = builder.use_var(ctx.vars[*src as usize]);
+                let fast_call = builder.ins().call(
+                    ctx.refs.get("array_write_number"),
+                    &[
+                        ctx.vm_param,
+                        ctx.registers_param,
+                        object_slot,
+                        key_value,
+                        src_value,
+                    ],
+                );
+                let fast_status = builder.inst_results(fast_call)[0];
+                let zero_status = iconst_i32(builder, 0);
+                let ok = builder.ins().icmp(IntCC::Equal, fast_status, zero_status);
+                let ok_block = builder.create_block();
+                let miss_block = builder.create_block();
+                builder.ins().brif(ok, ok_block, &[], miss_block, &[]);
+                builder.switch_to_block(ok_block);
+                builder.ins().jump(done_block, &[]);
+                builder.switch_to_block(miss_block);
+            }
             ensure_in_slot_raw(builder, ctx, *key, env[*key as usize]);
             ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
-            let object_slot = ctx.slot(builder, *object);
             let key_slot = ctx.slot(builder, *key);
             let src_slot = ctx.slot(builder, *src);
-            // Stage C D5: array-element specialization first (thin helper, no
-            // PropertyKey construction); the ordinary element path remains the
-            // fallthrough for every non-array receiver or key.
             let array_call = builder.ins().call(
                 ctx.refs.get("set_elem_array"),
                 &[
@@ -1698,9 +1854,7 @@ fn lower_native(
             );
             let array_status = builder.inst_results(array_call)[0];
             let zero_status = iconst_i32(builder, 0);
-            let array_ok = builder
-                .ins()
-                .icmp(IntCC::Equal, array_status, zero_status);
+            let array_ok = builder.ins().icmp(IntCC::Equal, array_status, zero_status);
             let generic_block = builder.create_block();
             let done_block = builder.create_block();
             builder

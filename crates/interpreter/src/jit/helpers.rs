@@ -419,6 +419,138 @@ pub unsafe extern "C" fn jit_helper_to_uint32(value: f64) -> u32 {
     crate::number::to_uint32(value)
 }
 
+// ---------------------------------------------------------------------------
+// Global numeric fast path (stage C): per-callsite IC (epoch + shape_id +
+// slot offset) over the realm global object. Globals are ordinary shaped
+// object properties, so the shape IC guards apply verbatim; a Number read or
+// write on a hit bypasses the hash-map lookup entirely. Internal callees
+// (function values) and non-Number bindings never learn and always fall back
+// to the ordinary get_global / set_global helpers.
+// ---------------------------------------------------------------------------
+
+/// Numeric global read (`GetGlobal`/`GetGlobalOrUndefined`): status `0` and
+/// the `Number` f64 on hit; `-1` miss/deopt (the caller falls back to
+/// `get_global`).
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_global`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_get_global_number(
+    vm: *mut std::ffi::c_void,
+    constants: *const Value,
+    name_idx: usize,
+    ic: *const std::cell::Cell<crate::jit::compiler::IcEntry>,
+) -> (i32, f64) {
+    if vm.is_null() || constants.is_null() || ic.is_null() {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    }
+    let cached = unsafe { (*ic).get() };
+    if cached.shape_id != 0 && cached.epoch == crate::shape::epoch() {
+        let vm = unsafe { &mut *(vm as *mut Vm) };
+        let global = vm.jit_global_object().borrow();
+        if global.shape.id == cached.shape_id
+            && let Some(Value::Number(number)) = global.slots.get(cached.offset as usize)
+        {
+            return (HelperStatus::Ok as i32, *number);
+        }
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    }
+    // Miss: full lookup through the ordinary path, then learn the entry when
+    // the binding is a plain shaped `Number` data global (internal callees
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    };
+    let key = PropertyKey::from_string(&name);
+    let Some(Value::Number(number)) = vm.jit_lookup_global(&name) else {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    };
+    let number = number;
+    let global = vm.jit_global_object().borrow();
+    if !global.shape.is_dictionary()
+        && let Some(&offset) = global.shape.index.get(&key)
+    {
+        unsafe {
+            (*ic).set(crate::jit::compiler::IcEntry {
+                epoch: crate::shape::epoch(),
+                shape_id: global.shape.id,
+                offset,
+            });
+        }
+        return (HelperStatus::Ok as i32, number);
+    }
+    (HelperStatus::Deopt as i32, f64::NAN)
+}
+
+/// Numeric global write (`SetGlobal`): on IC hit stores `value` in place over
+/// the existing `Number` slot; on miss runs the ordinary global set and
+/// relearns. A `Number` store carries no `Rc` edge, so no write barrier.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_global`].
+
+/// Numeric global write (`SetGlobal`): on IC hit stores `value` in place over
+/// the existing `Number` slot; on miss runs the ordinary global set and
+/// relearns. A `Number` store carries no `Rc` edge, so no write barrier.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_global`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_set_global_number(
+    vm: *mut std::ffi::c_void,
+    constants: *const Value,
+    name_idx: usize,
+    ic: *const std::cell::Cell<crate::jit::compiler::IcEntry>,
+    value: f64,
+) -> i32 {
+    if vm.is_null() || constants.is_null() || ic.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let cached = unsafe { (*ic).get() };
+    if cached.shape_id != 0 && cached.epoch == crate::shape::epoch() {
+        let vm = unsafe { &mut *(vm as *mut Vm) };
+        let mut global = vm.jit_global_object().borrow_mut();
+        if global.shape.id == cached.shape_id
+            && let Some(slot) = global.slots.get_mut(cached.offset as usize)
+            && let Value::Number(current) = slot
+        {
+            *current = value;
+            return HelperStatus::Ok as i32;
+        }
+        return HelperStatus::Deopt as i32;
+    }
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let key = PropertyKey::from_string(&name);
+    let global = vm.jit_global_object().clone();
+    if global
+        .borrow_mut()
+        .set(key.clone(), Value::Number(value))
+        .is_err()
+    {
+        return HelperStatus::Deopt as i32;
+    }
+    // Learn only when the write landed as a shaped data slot.
+    let borrowed = global.borrow();
+    if !borrowed.shape.is_dictionary()
+        && let Some(&offset) = borrowed.shape.index.get(&key)
+    {
+        unsafe {
+            (*ic).set(crate::jit::compiler::IcEntry {
+                epoch: crate::shape::epoch(),
+                shape_id: borrowed.shape.id,
+                offset,
+            });
+        }
+    }
+    HelperStatus::Ok as i32
+}
+
 /// JS `%` on two numbers (`f64` remainder is `fmod`: sign follows the
 /// dividend, division by zero and NaN yield NaN).
 ///
@@ -1783,6 +1915,205 @@ pub unsafe extern "C" fn jit_helper_set_elem_array(
     HelperStatus::Ok as i32
 }
 
+/// IC fast read specialised to Number-valued slots (`GetProp` stage-C D3
+/// CLIF-inline seam): on IC hit with a `Number` slot value the f64 is returned
+/// directly, so the caller keeps the value in an SSA register without a slot
+/// round-trip. Status `0` with `out = bits(value)`; `-1` miss/deopt (the
+/// caller falls back to the full `get_prop_ic`).
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_ic_read_number(
+    registers: *mut Value,
+    object_slot: usize,
+    ic: *const std::cell::Cell<crate::jit::compiler::IcEntry>,
+) -> (i32, f64) {
+    if registers.is_null() || ic.is_null() {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    }
+    let cached = unsafe { (*ic).get() };
+    if cached.shape_id == 0 {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    }
+    if cached.epoch != crate::shape::epoch() {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    }
+    let Value::Object(object) = (unsafe { &*registers.add(object_slot) }) else {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    };
+    let borrowed = object.borrow();
+    if borrowed.collection.is_some()
+        || !borrowed.accessors.is_empty()
+        || cached.shape_id != borrowed.shape.id
+    {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    }
+    match borrowed.slots.get(cached.offset as usize) {
+        Some(Value::Number(number)) => (HelperStatus::Ok as i32, *number),
+        _ => (HelperStatus::Deopt as i32, f64::NAN),
+    }
+}
+
+/// IC fast write specialised to `Number` overwrites (`SetProp` stage-C D3
+/// seam): on IC hit where both the old slot value and the new value are
+/// `Number`s, the f64 payload is stored in place (no `Rc` traffic, no
+/// property-map write). Any other case returns `-1` before any side effect
+/// and the caller falls back to the full `set_prop_ic`.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_ic_write_number(
+    registers: *const Value,
+    object_slot: usize,
+    ic: *const std::cell::Cell<crate::jit::compiler::IcEntry>,
+    value: f64,
+) -> i32 {
+    if registers.is_null() || ic.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let cached = unsafe { (*ic).get() };
+    if cached.shape_id == 0 || cached.epoch != crate::shape::epoch() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Value::Object(object) = (unsafe { &*registers.add(object_slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let mut borrowed = object.borrow_mut();
+    if borrowed.collection.is_some()
+        || !borrowed.accessors.is_empty()
+        || cached.shape_id != borrowed.shape.id
+    {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(slot) = borrowed.slots.get_mut(cached.offset as usize) else {
+        return HelperStatus::Deopt as i32;
+    };
+    // An in-place f64 store is only sound over an existing `Number` slot: the
+    // previous value owns no `Rc`, so overwriting the payload drops nothing.
+    match slot {
+        Value::Number(old) => {
+            *old = value;
+            HelperStatus::Ok as i32
+        }
+        _ => HelperStatus::Deopt as i32,
+    }
+}
+
+/// Array element fast read specialised to `Number` elements (`GetElem` D5
+/// seam): direct `Vec<Option<Value>>` index with no `PropertyKey`, no slot
+/// materialisation of the key and no fallback call. Status `0` + f64 on a
+/// dense in-bounds `Number` element; `-1` otherwise (caller falls back to
+/// `get_elem_array` / `get_elem`).
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_array_read_number(
+    registers: *mut Value,
+    object_slot: usize,
+    index: f64,
+) -> (i32, f64) {
+    if registers.is_null() || !index.is_finite() || index < 0.0 || index.fract() != 0.0 {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    }
+    let index = index as usize;
+    let Value::Object(object) = (unsafe { &*registers.add(object_slot) }) else {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    };
+    let borrowed = object.borrow();
+    if borrowed.collection.is_some() || !borrowed.accessors.is_empty() {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    }
+    let ObjectKind::Array(elements) = &borrowed.kind else {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    };
+    match elements.get(index) {
+        Some(Some(Value::Number(number))) => (HelperStatus::Ok as i32, *number),
+        _ => (HelperStatus::Deopt as i32, f64::NAN),
+    }
+}
+
+/// Array `length` fast read: status `0` + element count as f64 for an
+/// `ObjectKind::Array` receiver with no `length` accessor; `-1` otherwise.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_array_length(
+    registers: *mut Value,
+    object_slot: usize,
+) -> (i32, f64) {
+    if registers.is_null() {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    }
+    let Value::Object(object) = (unsafe { &*registers.add(object_slot) }) else {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    };
+    let borrowed = object.borrow();
+    // An empty accessor table proves there is no own `length` accessor; the
+    // per-iteration path must not construct a `PropertyKey` (that would
+    // allocate a `JsString` on every loop bound check).
+    if borrowed.collection.is_some() || !borrowed.accessors.is_empty() {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    }
+    let ObjectKind::Array(elements) = &borrowed.kind else {
+        return (HelperStatus::Deopt as i32, f64::NAN);
+    };
+    (HelperStatus::Ok as i32, elements.len() as f64)
+}
+
+/// Array element fast write specialised to `Number` stores (`SetElem` D5
+/// seam): direct element-slot write with no `PropertyKey` construction and no
+/// source slot materialisation. Growth resizes within the dense-array cap.
+/// Any non-array, non-extensible, accessor-bearing receiver deopts before any
+/// side effect.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_array_write_number(
+    vm: *mut std::ffi::c_void,
+    registers: *const Value,
+    object_slot: usize,
+    index: f64,
+    value: f64,
+) -> i32 {
+    if vm.is_null()
+        || registers.is_null()
+        || !index.is_finite()
+        || index < 0.0
+        || index.fract() != 0.0
+        || index >= 1_000_000.0
+    {
+        return HelperStatus::Deopt as i32;
+    }
+    let _ = vm;
+    let index = index as usize;
+    let Value::Object(object) = (unsafe { &*registers.add(object_slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let mut borrowed = object.borrow_mut();
+    if borrowed.collection.is_some() || !borrowed.extensible {
+        return HelperStatus::Deopt as i32;
+    }
+    let ObjectKind::Array(elements) = &mut borrowed.kind else {
+        return HelperStatus::Deopt as i32;
+    };
+    if elements.len() < index + 1 {
+        elements.resize(index + 1, None);
+    }
+    // `Number` stores carry no `Rc` edge, so no write barrier is required.
+    elements[index] = Some(Value::Number(value));
+    HelperStatus::Ok as i32
+}
+
 /// `+` fast path: String+String rope concat, Number+Number f64 add; anything
 /// else deopts (`-1`).
 ///
@@ -1801,16 +2132,28 @@ pub unsafe extern "C" fn jit_helper_add(
     }
     let left = unsafe { &*registers.add(lhs_slot) };
     let right = unsafe { &*registers.add(rhs_slot) };
-    let result = match (left, right) {
-        (Value::String(a), Value::String(b)) => {
-            // @trace REQ-BAOJS-042 in-place tail append for a uniquely-owned
-            // flat buffer (stage C design D7): `s = s + lit` reuses the rope
-            // tail's spare capacity instead of allocating a fresh node.
-            match crate::string::JsString::try_append_in_place(a, b) {
-                Some(appended) => Value::String(appended),
-                None => Value::String(a.concat(b)),
-            }
+    if let (Value::String(_), Value::String(_)) = (left, right) {
+        // @trace REQ-BAOJS-042 owned-take tail append (stage C design D7):
+        // `s = s + lit` takes the uniquely-owned string out of the
+        // destination slot, appends the literal's UTF-16 units in place
+        // (spare capacity reused; no fresh node), and writes it back. All
+        // other aliasing shapes fall back to the rope concat.
+        if dst == lhs_slot && lhs_slot != rhs_slot {
+            let owned =
+                unsafe { std::mem::replace(&mut *registers.add(lhs_slot), Value::Undefined) };
+            let Value::String(a) = owned else {
+                unreachable!("String arm guarantees a String slot value");
+            };
+            let Value::String(b) = (unsafe { &*registers.add(rhs_slot) }) else {
+                unreachable!("String arm guarantees a String slot value");
+            };
+            let appended = a.append_owned(b);
+            unsafe { slot_write(registers, dst, Value::String(appended)) };
+            return HelperStatus::Ok as i32;
         }
+    }
+    let result = match (left, right) {
+        (Value::String(a), Value::String(b)) => Value::String(a.concat(b)),
         (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
         _ => return HelperStatus::Deopt as i32,
     };

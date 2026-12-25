@@ -1376,6 +1376,13 @@ impl Vm {
         self.jit_pending_error.take()
     }
 
+    /// @trace REQ-BAOJS-042 the realm global object for the JIT global-IC
+    /// helpers (globals are ordinary shaped object properties).
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_global_object(&self) -> &ObjectRef {
+        &self.globals
+    }
+
     /// @trace REQ-BAOJS-011 resolves a global name for native `GetGlobal`:
     /// compiler-internal callee markers first, then the realm global map.
     #[cfg(feature = "jit")]
