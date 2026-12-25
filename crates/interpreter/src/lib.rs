@@ -11,6 +11,7 @@ mod number;
 mod object;
 mod parser;
 pub mod regexp; // @trace REQ-BAOJS-020 @trace REQ-BAOJS-004
+pub mod shape; // @trace REQ-BAOJS-042 shape (hidden class) model for JIT inline caches
 mod string;
 mod value;
 mod vm;

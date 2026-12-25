@@ -768,6 +768,80 @@ fn stage_b_throwing_native_propagation_matches_interpreter() {
 }
 
 #[test]
+fn stage_c_object_property_ic_monomorphic() {
+    let actual = assert_tiers_agree_native(
+        "var o = { x: 0 }; var i = 0; while (i < 500) { o.x = o.x + i; i = i + 1; } o.x;",
+        true,
+    );
+    assert_eq!(actual, number_key(124750.0));
+}
+
+#[test]
+fn stage_c_object_property_ic_shape_change() {
+    let actual = assert_tiers_agree_native(
+        "var o = { x: 0 }; o.x = 1; delete o.x; o.y;",
+        true,
+    );
+    // delete-miss reads as undefined
+    assert_eq!(actual, key(&Value::Undefined));
+}
+
+#[test]
+fn stage_c_object_property_ic_shape_change_delete() {
+    let actual = assert_tiers_agree_native(
+        "var o = { x: 0 }; o.x = 5; delete o.x; o.x;",
+        true,
+    );
+    assert_eq!(actual, key(&Value::Undefined));
+}
+
+#[test]
+fn stage_c_array_index_dense_loop() {
+    let actual = assert_tiers_agree_native(
+        "var a = []; var i = 0; while (i < 500) { a[i] = i * 2; i = i + 1; } var s = 0; i = 0; while (i < a.length) { s = s + a[i]; i = i + 1; } s;",
+        true,
+    );
+    assert_eq!(actual, number_key(249500.0));
+}
+
+#[test]
+fn stage_c_array_index_hole() {
+    let actual = assert_tiers_agree_native(
+        "var a = []; a[0] = 7; a[2] = 9; a[1];",
+        true,
+    );
+    assert_eq!(actual, key(&Value::Undefined));
+}
+
+#[test]
+fn stage_c_array_index_oob() {
+    let actual = assert_tiers_agree_native(
+        "var a = [1, 2, 3]; a[5];",
+        true,
+    );
+    assert_eq!(actual, key(&Value::Undefined));
+}
+
+#[test]
+fn stage_c_string_concat_chain() {
+    let actual = assert_tiers_agree_native(
+        "var s = \"\"; var i = 0; while (i < 200) { s = s + \"ab\"; i = i + 1; } s.length;",
+        true,
+    );
+    assert_eq!(actual, number_key(400.0));
+}
+
+#[test]
+fn stage_c_array_index_dense_object_string() {
+    let actual = assert_tiers_agree_native(
+        "var a = []; var i = 0; while (i < 500) { a[i] = \"x\" + i; i = i + 1; } a[249];",
+        true,
+    );
+    assert_eq!(actual, key(&Value::String(JsString::from_str("x249"))));
+}
+
+
+#[test]
 fn stage_b_shape_gate() {
     let object_program = compile("var o = { x: 1 }; o.x = o.x + 1;").expect("source compiles");
     assert!(

@@ -577,6 +577,8 @@ pub struct JsObject {
     pub(crate) property_order: Vec<PropertyKey>,
     /// @trace REQ-BAOJS-014 own accessor properties. Kept separate from
     /// `properties` so every reader of the data table keeps its exact meaning.
+    /// @trace REQ-BAOJS-042 accessor keys invalidate the shape; a shaped
+    /// object never carries accessors.
     pub accessors: PropertyMap<PropertyAccessor>,
     pub(crate) attributes: PropertyMap<PropertyAttributes>,
     pub(crate) realm_global: Option<ObjectRef>,
@@ -590,6 +592,13 @@ pub struct JsObject {
     /// collection keeps the ordinary property model (`kind`, `properties`,
     /// `prototype`) untouched, so no existing `ObjectKind` match changes.
     pub collection: Option<CollectionSlot>,
+    /// @trace REQ-BAOJS-042 hidden-class descriptor. Non-dictionary shapes
+    /// (id >= 1) have `slots.len() == shape.keys.len()` with `slots[i]` the
+    /// sole truth for `shape.keys[i]` and `properties` empty; the dictionary
+    /// shape (id 0) keeps `slots` empty and `properties` as the sole truth.
+    pub shape: crate::shape::ShapeRef,
+    /// @trace REQ-BAOJS-042 inline property slots indexed by shape offsets.
+    pub slots: Vec<Value>,
 }
 
 impl Default for JsObject {
@@ -604,6 +613,8 @@ impl Default for JsObject {
             realm_global: None,
             extensible: true,
             collection: None,
+            shape: crate::shape::Shape::root(),
+            slots: Vec::new(),
         }
     }
 }
@@ -632,6 +643,8 @@ impl JsObject {
             realm_global: None,
             extensible: true,
             collection: None,
+            shape: crate::shape::Shape::root(),
+            slots: Vec::new(),
         }))
     }
 
@@ -651,6 +664,8 @@ impl JsObject {
             realm_global: None,
             extensible: true,
             collection: Some(collection),
+            shape: crate::shape::Shape::root(),
+            slots: Vec::new(),
         }))
     }
 
@@ -668,6 +683,8 @@ impl JsObject {
             realm_global: None,
             extensible: true,
             collection: None,
+            shape: crate::shape::Shape::root(),
+            slots: Vec::new(),
         }))
     }
 
@@ -682,6 +699,8 @@ impl JsObject {
             realm_global: None,
             extensible: true,
             collection: None,
+            shape: crate::shape::Shape::root(),
+            slots: Vec::new(),
         }))
     }
 
@@ -703,6 +722,8 @@ impl JsObject {
             realm_global: None,
             extensible: true,
             collection: None,
+            shape: crate::shape::Shape::root(),
+            slots: Vec::new(),
         }))
     }
 
@@ -837,7 +858,70 @@ impl JsObject {
         // @trace REQ-BAOJS-014 an own accessor is answered by the VM (it must
         // invoke the getter function), so the raw data read reports a miss for
         // an accessor key; the VM's OrdinaryGet reads `accessors` first.
-        self.properties.get(key).cloned()
+        self.data_get(key)
+    }
+
+    /// @trace REQ-BAOJS-042 raw own data-property read: shaped objects read
+    /// `slots[offset]` through the shape index, dictionary objects read
+    /// `properties`.
+    pub(crate) fn data_get(&self, key: &PropertyKey) -> Option<Value> {
+        if self.shape.is_dictionary() {
+            return self.properties.get(key).cloned();
+        }
+        let &offset = self.shape.index.get(key)?;
+        self.slots.get(offset as usize).cloned()
+    }
+
+    /// @trace REQ-BAOJS-042 own data-property presence on the raw data table.
+    pub(crate) fn has_data_key(&self, key: &PropertyKey) -> bool {
+        if self.shape.is_dictionary() {
+            self.properties.contains_key(key)
+        } else {
+            self.shape.index.contains_key(key)
+        }
+    }
+
+    /// @trace REQ-BAOJS-042 every own data key in insertion order.
+    pub(crate) fn data_keys(&self) -> Vec<PropertyKey> {
+        if self.shape.is_dictionary() {
+            self.properties.keys().cloned().collect()
+        } else {
+            self.shape.keys.clone()
+        }
+    }
+
+    /// @trace REQ-BAOJS-042 every own data entry as owned pairs (cold paths).
+    pub(crate) fn data_pairs(&self) -> Vec<(PropertyKey, Value)> {
+        if self.shape.is_dictionary() {
+            self.properties
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        } else {
+            self.shape
+                .keys
+                .iter()
+                .zip(self.slots.iter())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }
+    }
+
+    /// @trace REQ-BAOJS-042 raw own data-property write: shaped objects store
+    /// into the slot (transitioning when the key is new), dictionary objects
+    /// store into `properties`. No attribute/order side effects.
+    pub(crate) fn set_data_entry(&mut self, key: PropertyKey, value: Value) {
+        if self.shape.is_dictionary() {
+            self.properties.insert(key, value);
+            return;
+        }
+        if let Some(&offset) = self.shape.index.get(&key) {
+            self.slots[offset as usize] = value;
+        } else {
+            let next = self.shape.transition(&key);
+            self.slots.push(value);
+            self.shape = next;
+        }
     }
 
     /// @trace REQ-BAOJS-014 the own accessor record of `key`, if the own
@@ -848,8 +932,8 @@ impl JsObject {
 
     /// @trace REQ-BAOJS-014 own-property presence covering both tables: an
     /// accessor key is an own property exactly like a data key.
-    fn has_table_key(&self, key: &PropertyKey) -> bool {
-        self.properties.contains_key(key) || self.accessors.contains_key(key)
+    pub(crate) fn has_table_key(&self, key: &PropertyKey) -> bool {
+        self.has_data_key(key) || self.accessors.contains_key(key)
     }
 
     /// Own-property presence (arrays: in-bounds non-hole elements and
@@ -969,12 +1053,16 @@ impl JsObject {
         // path: reading it back must stay consistent). An accessor that no
         // longer exists as data is removed from the accessor table; the data
         // key takes its place.
+        if self.accessors.remove(&key).is_some() && !self.shape.is_dictionary() {
+            self.invalidate_shape();
+        } else {
+            self.accessors.remove(&key);
+        }
         let existed = self.has_table_key(&key);
         if !existed {
             self.property_order.push(key.clone());
         }
-        self.accessors.remove(&key);
-        self.properties.insert(key, value);
+        self.set_data_entry(key, value);
         Ok(())
     }
 
@@ -1002,6 +1090,9 @@ impl JsObject {
         if !existed {
             self.property_order.push(key.clone());
         }
+        if !self.shape.is_dictionary() {
+            self.invalidate_shape();
+        }
         self.properties.remove(&key);
         self.accessors.insert(key.clone(), accessor);
         self.attributes.insert(key, attributes);
@@ -1009,10 +1100,57 @@ impl JsObject {
 
     /// @trace REQ-BAOJS-014 removes an own property from both tables (delete).
     pub(crate) fn remove_own_key(&mut self, key: &PropertyKey) {
-        self.properties.remove(key);
+        let _ = self.data_remove(key);
         self.accessors.remove(key);
         self.attributes.remove(key);
         self.property_order.retain(|entry| entry != key);
+    }
+
+    /// @trace REQ-BAOJS-042 removes an own data key: shaped objects invalidate
+    /// (materialize) then remove; dictionary objects remove directly.
+    pub(crate) fn data_remove(&mut self, key: &PropertyKey) -> Option<Value> {
+        if self.shape.is_dictionary() {
+            return self.properties.remove(key);
+        }
+        if self.shape.index.contains_key(key) {
+            let value = self.data_get(key);
+            self.invalidate_shape();
+            self.properties.remove(key);
+            return value;
+        }
+        None
+    }
+
+    /// @trace REQ-BAOJS-042 materialises slots into `properties` for dictionary
+    /// access, resets the shape to dictionary (id 0), clears slots, bumps epoch.
+    pub(crate) fn invalidate_shape(&mut self) {
+        if self.shape.is_dictionary() {
+            return;
+        }
+        for (key, value) in self
+            .shape
+            .keys
+            .iter()
+            .cloned()
+            .zip(self.slots.iter().cloned())
+        {
+            self.properties.insert(key, value);
+        }
+        self.shape = crate::shape::Shape::dictionary();
+        self.slots.clear();
+        crate::shape::bump_shape_epoch();
+    }
+
+    /// @trace REQ-BAOJS-042 ordinary data-property write through shape sync:
+    /// replaces an accessor under the same key, then writes the data slot.
+    /// The attributes table is left to the caller.
+    pub(crate) fn define_ordinary_data_entry(&mut self, key: PropertyKey, value: Value) {
+        if self.accessors.remove(&key).is_some() && !self.shape.is_dictionary() {
+            self.invalidate_shape();
+        } else {
+            self.accessors.remove(&key);
+        }
+        self.set_data_entry(key, value);
     }
 }
 
@@ -1025,7 +1163,8 @@ pub fn own_keys_ordered(object: &JsObject) -> Vec<PropertyKey> {
     let mut indices = Vec::new();
     let mut names = Vec::new();
     let mut symbols = Vec::new();
-    for key in object.properties.keys().chain(object.accessors.keys()) {
+    let data_keys_vec = object.data_keys();
+    for key in data_keys_vec.iter().chain(object.accessors.keys()) {
         if let PropertyKey::Index(index) = key {
             indices.push(*index);
         }
@@ -1053,7 +1192,7 @@ pub fn own_keys_ordered(object: &JsObject) -> Vec<PropertyKey> {
     }
     let mut untracked_names = Vec::new();
     let mut untracked_symbols = Vec::new();
-    for key in object.properties.keys().chain(object.accessors.keys()) {
+    for key in object.data_keys().iter().chain(object.accessors.keys()) {
         if is_internal_property_key(key) {
             continue;
         }
@@ -1107,11 +1246,8 @@ pub(crate) const DATE_VALUE_KEY: &str = "\u{0}baojs-date-value";
 
 /// Reads an engine-internal own slot stored in the property table.
 pub(crate) fn internal_property(object: &ObjectRef, key: &str) -> Option<Value> {
-    object
-        .borrow()
-        .properties
-        .get(&PropertyKey::from_str(key))
-        .cloned()
+    let borrowed = object.borrow();
+    borrowed.data_get(&PropertyKey::from_str(key))
 }
 
 /// Writes an engine-internal own slot in the property table with the
@@ -1120,11 +1256,17 @@ pub(crate) fn set_internal_property(object: &ObjectRef, key: &str, value: Value)
     crate::gc::note_value(&value);
     let key = PropertyKey::from_str(key);
     let mut borrowed = object.borrow_mut();
-    borrowed.accessors.remove(&key);
-    borrowed.properties.insert(key.clone(), value);
+    if borrowed.accessors.remove(&key).is_some() && !borrowed.shape.is_dictionary() {
+        borrowed.invalidate_shape();
+    }
+    borrowed.set_data_entry(key.clone(), value);
     borrowed
         .attributes
         .insert(key, PropertyAttributes::fixed_builtin());
+    // non-ordinary attributes imply dictionary mode
+    if !borrowed.shape.is_dictionary() {
+        borrowed.invalidate_shape();
+    }
 }
 
 /// @trace REQ-BAOJS-030 installs the realm-independent own properties of a
@@ -1205,11 +1347,19 @@ pub(crate) fn define_with_attributes_keyed(
     attributes: PropertyAttributes,
 ) {
     let mut object = object.borrow_mut();
+    // @trace REQ-BAOJS-042 an accessor overwrite and any non-ordinary
+    // attribute set leave the transition tree: materialize slots into
+    // `properties` first (dictionary mode), then write through the table.
+    if object.accessors.remove(&key).is_some() && !object.shape.is_dictionary() {
+        object.invalidate_shape();
+    }
+    if attributes != PropertyAttributes::ordinary() && !object.shape.is_dictionary() {
+        object.invalidate_shape();
+    }
     let existed = object.has_table_key(&key);
     if !existed {
         object.property_order.push(key.clone());
     }
-    object.accessors.remove(&key);
-    object.properties.insert(key.clone(), value);
+    object.set_data_entry(key.clone(), value);
     object.attributes.insert(key, attributes);
 }

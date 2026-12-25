@@ -265,6 +265,10 @@ impl Node {
                 // collection/proxy must drop its internal-slot edges too, or the
                 // swept subgraph would stay strongly linked through them.
                 borrowed.collection = None;
+                // @trace REQ-BAOJS-042 inline slots hold strong edges mirroring
+                // `properties`; clear them and reset the shape before freeing.
+                borrowed.slots.clear();
+                borrowed.shape = crate::shape::Shape::root();
                 true
             }
             Self::Function(function) => {
@@ -393,6 +397,11 @@ impl GcTrace for JsObject {
             tracer.trace_object(realm_global);
         }
         for value in self.properties.values() {
+            tracer.trace_value(value);
+        }
+        // @trace REQ-BAOJS-042 inline slots mirror properties entries and are
+        // strong GC edges (same Rc clones as the property table).
+        for value in &self.slots {
             tracer.trace_value(value);
         }
         // @trace REQ-BAOJS-014 own accessor getter/setter functions are strong

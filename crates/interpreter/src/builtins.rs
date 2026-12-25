@@ -2978,8 +2978,7 @@ impl JsonWriter {
             let borrowed = object.borrow();
             let to_json = PropertyKey::from_str("toJSON");
             if borrowed
-                .properties
-                .get(&to_json)
+                .data_get(&to_json)
                 .is_some_and(|value| matches!(value, Value::Function(_)))
             {
                 return Err(JsError::unsupported(
@@ -3006,7 +3005,7 @@ impl JsonWriter {
                 }
                 ObjectKind::Ordinary => {
                     let mut entries: Vec<(PropertyKey, Value)> = borrowed
-                        .properties
+                        .data_pairs()
                         .iter()
                         .filter(|(key, _)| {
                             // JSON.stringify enumerates enumerable own
@@ -3014,9 +3013,12 @@ impl JsonWriter {
                             // non-enumerable attribute set.
                             borrowed
                                 .attributes
-                                .get(*key)
+                                .get(key)
                                 .is_none_or(|attributes| attributes.enumerable)
                         })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .into_iter()
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect();
                     // Deterministic output: integer-like keys in ascending
@@ -3884,7 +3886,7 @@ fn object_own_descriptor(
         }
         ObjectKind::Ordinary | ObjectKind::HostApi => {}
     }
-    if let Some(value) = borrowed.properties.get(key) {
+    if let Some(value) = borrowed.data_get(key) {
         let attributes = borrowed
             .attributes
             .get(key)

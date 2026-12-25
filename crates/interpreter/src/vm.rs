@@ -288,9 +288,7 @@ pub(crate) fn register_realm_intrinsic_prototypes(global: &ObjectRef) {
         let iterator_key = PropertyKey::Symbol(crate::value::JsSymbol::well_known_iterator());
         let array_iterator_method = array_prototype
             .borrow()
-            .properties
-            .get(&iterator_key)
-            .cloned()
+            .data_get(&iterator_key)
             .unwrap_or_else(|| {
                 panic!("realm is not installed: Array.prototype[Symbol.iterator] is missing")
             });
@@ -1437,140 +1435,49 @@ impl Vm {
         }
     }
 
-    /// @trace REQ-BAOJS-011 fast native call entry used by
-    /// `jit_helper_call` / `jit_helper_call_method`. Returns `0` (wrote
-    /// `*dst`), `-1` (no side effect; the interpreter must execute the Call),
-    /// `-2` (pending error stored).
+    /// @trace REQ-BAOJS-042 fast-call native entry on pooled register arrays.
+    /// Reads the callee's argument slots from the caller's register array once
+    /// (`slot_clone` per parameter, no `Vec<Value>` materialisation), fills the
+    /// callee's pooled register array, and enters the 12-parameter ABI entry
+    /// with `params_f64` + `flags=1` (trusted path, skip entry guard).
+    /// Status `0` wrote `*dst`; `-1` deopted at `resume_pc == 0`; `-2`
+    /// pending error stored.
     #[cfg(feature = "jit")]
-    pub(crate) fn jit_fast_call(
+    fn run_jit_fast_call_slots(
         &mut self,
-        callee: &Value,
-        receiver: Option<&Value>,
-        args: &[Value],
-        dst: &mut Value,
-    ) -> i32 {
-        let Value::Function(function) = callee else {
-            return -1;
-        };
-        match &function.kind {
-            FunctionKind::Native(_) => {
-                let this_value = receiver.cloned().unwrap_or(Value::Undefined);
-                match self.call_sync(callee, this_value, args.to_vec()) {
-                    Ok(value) => {
-                        *dst = value;
-                        0
-                    }
-                    Err(error) => {
-                        self.jit_store_pending_error(error);
-                        -2
-                    }
-                }
-            }
-            FunctionKind::User {
-                program,
-                index,
-                upvalues,
-            } => {
-                let program = Rc::clone(program);
-                let index = *index;
-                let upvalues = upvalues.clone();
-                let chunk = match program.functions.get(index as usize) {
-                    Some(chunk) => chunk,
-                    None => return -1,
-                };
-                if chunk.is_arrow
-                    || chunk.is_async
-                    || chunk.generator_state_slot.is_some()
-                    || !chunk.handlers.is_empty()
-                    || chunk.arguments_slot.is_some()
-                {
-                    return -1;
-                }
-                let parameters = match usize::try_from(chunk.parameters) {
-                    Ok(count) => count,
-                    Err(_) => return -1,
-                };
-                // Missing params would arrive as `undefined` and fail the
-                // native entry guard; let the interpreter build the frame.
-                if args.len() < parameters {
-                    return -1;
-                }
-                if args[..parameters]
-                    .iter()
-                    .any(|value| !matches!(value, Value::Number(_)))
-                {
-                    return -1;
-                }
-                // One-slot last-call cache: the bench hot loops repeatedly
-                // call the same function on the same program; reuse the
-                // compiled code without re-locking the tier map.
-                let program_ptr = Rc::as_ptr(&program) as *const u8;
-                let code = if let Some(jit) = self.jit.as_ref() {
-                    if let Some((ptr, idx, cached)) = &jit.last_call {
-                        if *ptr == program_ptr && *idx == index {
-                            Some(cached.clone())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let code = match code {
-                    Some(c) => c,
-                    None => {
-                        let Some(c) = self.jit_compile_for_call(&program, index) else {
-                            return -1;
-                        };
-                        if let Some(jit) = self.jit.as_mut() {
-                            jit.last_call = Some((program_ptr, index, c.clone()));
-                        }
-                        c
-                    }
-                };
-                let register_count = code.register_count;
-                if register_count < parameters {
-                    return -1;
-                }
-                self.run_jit_fast_call(code, &program, index, &upvalues, &args[..parameters], dst)
-            }
-            FunctionKind::Bound { .. } => -1,
-        }
-    }
-
-    /// @trace REQ-BAOJS-011 invokes a fast-call-eligible user chunk natively
-    /// on a pooled register array (`active_frames`). Status `0` wrote
-    /// `*dst`; `-1` means the chunk deopted at `resume_pc == 0` and was
-    /// rejected (no side effect; the caller must let the interpreter execute
-    /// the call); `-2` means a pending error was stored.
-    #[cfg(feature = "jit")]
-    fn run_jit_fast_call(
-        &mut self,
-        code: crate::jit::JitCode,
+        code: crate::jit::JitCallTarget,
         program: &Rc<Program>,
         index: u32,
         upvalues: &[BindingCellRef],
-        params: &[Value],
+        caller_registers: *const Value,
+        arg_slots: *const u32,
+        n_args: usize,
+        parameters: usize,
+        params_f64: &[f64],
         dst: &mut Value,
     ) -> i32 {
         let register_count = code.register_count;
         let mut registers = match self.jit.as_mut().and_then(|jit| jit.spare_frames.pop()) {
             Some(mut registers) => {
-                registers.clear();
-                registers.resize(register_count, Value::Undefined);
+                if registers.len() != register_count {
+                    registers.resize(register_count, Value::Undefined);
+                }
                 registers
             }
             None => vec![Value::Undefined; register_count],
         };
-        for (slot, value) in registers.iter_mut().zip(params) {
-            *slot = value.clone();
+        // Fill the first `parameters` callee slots from the caller's argument
+        // slots: one owned clone per parameter (the callee register array is a
+        // GC root for the whole call), reusing the already-`Undefined` spare
+        // array for the rest.
+        for i in 0..parameters {
+            let slot = unsafe { arg_slots.add(i).read() as usize };
+            registers[i] = unsafe { (*caller_registers.add(slot)).clone() };
         }
         let registers_ptr = registers.as_mut_ptr();
         let vm_ptr = self as *mut Vm as *mut std::ffi::c_void;
-        let constants_ptr = code.constants.as_ptr();
-        let constant_count = code.constants.len();
+        let constants_ptr = code.constants_ptr;
+        let constant_count = code.constants_len;
         let upvalues_ptr = upvalues.as_ptr();
         let upvalue_count = upvalues.len();
         if let Some(jit) = self.jit.as_mut() {
@@ -1579,9 +1486,11 @@ impl Vm {
         let mut out = std::mem::MaybeUninit::<Value>::uninit();
         // SAFETY: `registers_ptr` points into this call's own register vector,
         // which sits on `active_frames` for the whole call (a GC root) and is
-        // never resized during it; `constants_ptr` is owned by the `JitCode`
-        // kept alive by the tier state; `upvalues_ptr` points to the callee's
-        // upvalue slice for the call duration.
+        // never resized during it; `constants_ptr` points into the constants
+        // array owned by the compiled `JitCode` retained in `JitCompiler` for
+        // the lifetime of the compiler; `upvalues_ptr` points to the callee's
+        // upvalue slice for the call duration; `params_f64` supplies the
+        // parameter f64s for the trusted entry guard path (flags bit 0 set).
         let status = unsafe {
             let entry_fn = code.entry_fn();
             entry_fn(
@@ -1595,6 +1504,8 @@ impl Vm {
                 0,
                 upvalues_ptr,
                 upvalue_count,
+                params_f64.as_ptr(),
+                1,
             )
         };
         if let Some(jit) = self.jit.as_mut() {
@@ -1627,11 +1538,14 @@ impl Vm {
                     self.jit_park_registers(registers);
                     return -1;
                 }
+                // Cold path: deopt re-entry needs owned parameter values to
+                // rebuild the interpreter frame.
+                let params = unsafe { Self::arg_slots_read(caller_registers, arg_slots, n_args) };
                 self.resume_fast_call(
                     program,
                     index,
                     upvalues,
-                    params,
+                    &params[..parameters],
                     registers,
                     payload.resume_pc,
                     dst,
@@ -1651,11 +1565,180 @@ impl Vm {
         }
     }
 
-    /// Clears a spent fast-call register array (dropping its owned `Value`s so
-    /// it holds nothing GC-visible) and returns it to the spare pool.
+    /// @trace REQ-BAOJS-042 fast-call entry used by `jit_helper_call` /
+    /// `jit_helper_call_method`. Takes the callee and receiver by borrow (no
+    /// clone) and reads arguments by slot index from the caller's register
+    /// array (no `Vec<Value>` materialisation on the hot path).
+    ///
+    /// # Safety
+    ///
+    /// `caller_registers` must point to the caller's register array and
+    /// `arg_slots` (when `n_args > 0`) to `n_args` valid slot indices into it;
+    /// `callee` and `receiver` must be valid references during the call. The
+    /// caller's register array is not mutated while the callee runs (the
+    /// callee runs on its own pooled register array), so those borrows hold.
+    #[cfg(feature = "jit")]
+    pub(crate) unsafe fn jit_fast_call_slots(
+        &mut self,
+        callee: &Value,
+        receiver: Option<&Value>,
+        caller_registers: *const Value,
+        arg_slots: *const u32,
+        n_args: usize,
+        dst: &mut Value,
+    ) -> i32 {
+        // Fail-closed guard: a non-empty argument list with null slot array
+        // (or null caller register array) mirrors the old `read_call_args`
+        // `None` → deopt behaviour.
+        if n_args > 0 && (caller_registers.is_null() || arg_slots.is_null()) {
+            return -1;
+        }
+        let Value::Function(function) = callee else {
+            return -1;
+        };
+        match &function.kind {
+            FunctionKind::Native(_) => {
+                let this_value = receiver.cloned().unwrap_or(Value::Undefined);
+                let args = unsafe { Self::arg_slots_read(caller_registers, arg_slots, n_args) };
+                match self.call_sync(callee, this_value, args) {
+                    Ok(value) => {
+                        *dst = value;
+                        0
+                    }
+                    Err(error) => {
+                        self.jit_store_pending_error(error);
+                        -2
+                    }
+                }
+            }
+            FunctionKind::User {
+                program,
+                index,
+                upvalues,
+            } => {
+                let chunk = match program.functions.get(*index as usize) {
+                    Some(chunk) => chunk,
+                    None => return -1,
+                };
+                if chunk.is_arrow
+                    || chunk.is_async
+                    || chunk.generator_state_slot.is_some()
+                    || !chunk.handlers.is_empty()
+                    || chunk.arguments_slot.is_some()
+                {
+                    return -1;
+                }
+                let parameters = match usize::try_from(chunk.parameters) {
+                    Ok(count) => count,
+                    Err(_) => return -1,
+                };
+                if n_args < parameters {
+                    return -1;
+                }
+                // The trusted entry supplies at most 8 parameter f64s.
+                if parameters > 8 {
+                    return -1;
+                }
+                // Fast-call entry accepts only Number parameters; any other
+                // argument slot means the caller frame wasn't prepared fresh.
+                // Build the trusted entry's params_f64 array in the same pass.
+                let mut params_f64 = [0.0f64; 8];
+                for i in 0..parameters {
+                    let slot = unsafe { arg_slots.add(i).read() } as usize;
+                    let Value::Number(value) = (unsafe { &*caller_registers.add(slot) }) else {
+                        return -1;
+                    };
+                    params_f64[i] = *value;
+                }
+                // One-slot last-call cache: the bench hot loops repeatedly
+                // call the same function on the same program; reuse the
+                // compiled code without re-locking the tier map.
+                let program_ptr = Rc::as_ptr(program) as *const u8;
+                let code = if let Some(jit) = self.jit.as_ref() {
+                    if let Some((ptr, idx, cached)) = &jit.last_call {
+                        if *ptr == program_ptr && *idx == *index {
+                            Some(*cached)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let code = match code {
+                    Some(c) => c,
+                    None => {
+                        let Some(c) = self.jit_compile_for_call(program, *index) else {
+                            return -1;
+                        };
+                        let target = crate::jit::JitCallTarget::from_code(&c);
+                        if let Some(jit) = self.jit.as_mut() {
+                            jit.last_call = Some((program_ptr, *index, target));
+                        }
+                        target
+                    }
+                };
+                let register_count = code.register_count;
+                if register_count < parameters {
+                    return -1;
+                }
+                self.run_jit_fast_call_slots(
+                    code,
+                    program,
+                    *index,
+                    upvalues,
+                    caller_registers,
+                    arg_slots,
+                    n_args,
+                    parameters,
+                    &params_f64,
+                    dst,
+                )
+            }
+            FunctionKind::Bound { .. } => -1,
+        }
+    }
+
+    /// Reads `n_args` slot indices from `args_ptr`, cloning each slot value from
+    /// `registers`. Cold path only (deopt resume needs owned arguments); the
+    /// hot fast-call path avoids this by writing `slot_clone` results directly
+    /// into the callee's register array.
+    ///
+    /// # Safety
+    ///
+    /// `registers` must point to an initialised register array and `arg_slots`
+    /// (when `n_args > 0`) to `n_args` slot indices valid in that array.
+    #[cfg(feature = "jit")]
+    unsafe fn arg_slots_read(
+        registers: *const Value,
+        arg_slots: *const u32,
+        n_args: usize,
+    ) -> Vec<Value> {
+        if n_args == 0 {
+            return Vec::new();
+        }
+        if arg_slots.is_null() {
+            return Vec::new();
+        }
+        let slots = unsafe { std::slice::from_raw_parts(arg_slots, n_args) };
+        let mut args = Vec::with_capacity(n_args);
+        for &slot in slots {
+            args.push(unsafe { (*registers.add(slot as usize)).clone() });
+        }
+        args
+    }
+
+    /// Clears a spent fast-call register array's values (writing `Undefined`
+    /// over each owned `Value` so no `Rc` stays alive and the array holds
+    /// nothing GC-visible) and returns it to the spare pool at its existing
+    /// length so a same-shaped next call reuses it without resize.
     #[cfg(feature = "jit")]
     fn jit_park_registers(&mut self, mut registers: Vec<Value>) {
-        registers.clear();
+        for slot in registers.iter_mut() {
+            *slot = Value::Undefined;
+        }
         if let Some(jit) = self.jit.as_mut() {
             jit.spare_frames.push(registers);
         }
@@ -4104,6 +4187,8 @@ impl Vm {
                 cell_count,
                 upvalues_ptr,
                 upvalue_count,
+                std::ptr::null(),
+                0,
             )
         };
         if let Some(jit) = self.jit.as_mut() {
@@ -7491,7 +7576,7 @@ impl Vm {
 }
 
 /// @trace REQ-BAOJS-011 whether `chunk` may run on the native fast-call path
-/// (`Vm::jit_compile_for_call` / `Vm::run_jit_fast_call`): structural gate
+/// (`Vm::jit_compile_for_call` / `Vm::run_jit_fast_call_slots`): structural gate
 /// passes, no cell locals, ordinary function shape (not arrow / async /
 /// generator, no handlers, no arguments object) and every instruction is
 /// `Native` — a deopt point would hand a half-executed native call to the
@@ -8303,9 +8388,9 @@ fn object_rest(
                             entries.push((PropertyKey::Index(index as u32), element.clone()));
                         }
                     }
-                    for (key, property) in borrowed.properties.iter() {
-                        if let PropertyKey::Name(_) | PropertyKey::Symbol(_) = key
-                            && enumerable_property(&borrowed, key)
+                    for (key, property) in borrowed.data_pairs() {
+                        if let PropertyKey::Name(_) | PropertyKey::Symbol(_) = &key
+                            && enumerable_property(&borrowed, &key)
                         {
                             entries.push((key.clone(), property.clone()));
                         }
@@ -8315,10 +8400,10 @@ fn object_rest(
                     for (index, argument) in values.iter().enumerate() {
                         entries.push((PropertyKey::Index(index as u32), argument.clone()));
                     }
-                    for (key, property) in borrowed.properties.iter() {
-                        if let PropertyKey::Name(name) = key
+                    for (key, property) in borrowed.data_pairs() {
+                        if let PropertyKey::Name(name) = &key
                             && !is_length_name(name)
-                            && enumerable_property(&borrowed, key)
+                            && enumerable_property(&borrowed, &key)
                         {
                             entries.push((key.clone(), property.clone()));
                         }
@@ -8388,8 +8473,7 @@ fn object_rest(
     for index in order {
         object
             .borrow_mut()
-            .properties
-            .insert(keys[index].clone(), values[index].clone());
+            .define_ordinary_data_entry(keys[index].clone(), values[index].clone());
     }
     Ok(object)
 }
@@ -8397,12 +8481,12 @@ fn object_rest(
 fn collect_object_entries(object: &JsObject, entries: &mut Vec<(PropertyKey, Value)>) {
     let mut indices = Vec::new();
     let mut names = Vec::new();
-    for (key, property) in object.properties.iter() {
-        if !enumerable_property(object, key) {
+    for (key, property) in object.data_pairs() {
+        if !enumerable_property(object, &key) {
             continue;
         }
         match key {
-            PropertyKey::Index(index) => indices.push((*index, property.clone())),
+            PropertyKey::Index(index) => indices.push((index, property.clone())),
             PropertyKey::Name(name) => names.push((name.clone(), property.clone())),
             // @trace REQ-BAOJS-002 object-rest copies enumerable string keys.
             PropertyKey::Symbol(_) => {}
@@ -8573,7 +8657,7 @@ fn ordinary_own_enumerable(from: &Value, key: &PropertyKey) -> bool {
                 }
                 ObjectKind::Ordinary | ObjectKind::HostApi => {}
             }
-            if borrowed.properties.contains_key(key) {
+            if borrowed.data_get(key).is_some() {
                 return borrowed
                     .attributes
                     .get(key)

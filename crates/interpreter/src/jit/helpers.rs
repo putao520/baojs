@@ -137,6 +137,191 @@ pub unsafe extern "C" fn jit_helper_set_property(
     }
 }
 
+/// Fast named-property read with inline cache (`GetProp` IC). On an IC hit
+/// (epoch + shape_id match) the value is read from `slots[offset]` directly;
+/// otherwise the ordinary `[[Get]]` runs and the IC cell is relearned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_get_prop_ic(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    object_slot: usize,
+    constants: *const Value,
+    name_idx: usize,
+    ic: *const std::cell::Cell<crate::jit::compiler::IcEntry>,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() || ic.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let key = PropertyKey::from_string(&name);
+    let obj_val = unsafe { slot_clone(registers as *const Value, object_slot) };
+    let object = match &obj_val {
+        Value::Object(object) => object.clone(),
+        _ => return HelperStatus::Deopt as i32,
+    };
+    let borrowed = object.borrow();
+    if borrowed.shape.is_dictionary() {
+        drop(borrowed);
+        return match fast_get_property(&obj_val, &key) {
+            Some(value) => {
+                unsafe { slot_write(registers, dst, value) };
+                HelperStatus::Ok as i32
+            }
+            None => HelperStatus::Deopt as i32,
+        };
+    }
+    let shape_id = borrowed.shape.id;
+    let offset = borrowed.shape.index.get(&key).copied().unwrap_or(u32::MAX);
+    let current_epoch = crate::shape::epoch();
+    drop(borrowed);
+    let ic_cell = unsafe { &*ic };
+    let cached = ic_cell.get();
+    let hit = cached.epoch == current_epoch
+        && cached.shape_id == shape_id
+        && cached.shape_id != 0
+        && offset != u32::MAX;
+    if hit {
+        let obj_val = unsafe { slot_clone(registers as *const Value, object_slot) };
+        let object = match &obj_val {
+            Value::Object(object) => object.clone(),
+            _ => return HelperStatus::Deopt as i32,
+        };
+        let borrowed = object.borrow();
+        let value = borrowed.slots.get(offset as usize).cloned();
+        drop(borrowed);
+        return match value {
+            Some(value) => {
+                unsafe { slot_write(registers, dst, value) };
+                HelperStatus::Ok as i32
+            }
+            None => HelperStatus::Deopt as i32,
+        };
+    }
+    match fast_get_property(&obj_val, &key) {
+        Some(value) => {
+            let obj_val = unsafe { slot_clone(registers as *const Value, object_slot) };
+            let object = match &obj_val {
+                Value::Object(object) => object.clone(),
+                _ => return HelperStatus::Deopt as i32,
+            };
+            let borrowed = object.borrow();
+            let offset = borrowed.shape.index.get(&key).copied().unwrap_or(u32::MAX);
+            let new_shape_id = borrowed.shape.id;
+            let new_epoch = crate::shape::epoch();
+            drop(borrowed);
+            ic_cell.set(crate::jit::compiler::IcEntry {
+                epoch: new_epoch,
+                shape_id: new_shape_id,
+                offset,
+            });
+            unsafe { slot_write(registers, dst, value) };
+            HelperStatus::Ok as i32
+        }
+        None => HelperStatus::Deopt as i32,
+    }
+}
+
+/// Fast named-property write with inline cache (`SetProp` IC). On an IC hit
+/// writes `slots[offset]` directly; on miss runs ordinary `[[Set]]` and
+/// relearns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_set_prop_ic(
+    vm: *mut std::ffi::c_void,
+    registers: *const Value,
+    object_slot: usize,
+    constants: *const Value,
+    name_idx: usize,
+    src_slot: usize,
+    ic: *const std::cell::Cell<crate::jit::compiler::IcEntry>,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() || ic.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let key = PropertyKey::from_string(&name);
+    let obj_val = unsafe { slot_clone(registers, object_slot) };
+    let object = match &obj_val {
+        Value::Object(object) => object.clone(),
+        _ => return HelperStatus::Deopt as i32,
+    };
+    let borrowed = object.borrow();
+    if borrowed.shape.is_dictionary()
+        || !borrowed.extensible
+        || borrowed.accessors.contains_key(&key)
+        || borrowed
+            .attributes
+            .get(&key)
+            .is_some_and(|attributes| !attributes.writable)
+    {
+        drop(borrowed);
+        if !prototype_chain_allows_write(&object, &key) {
+            return HelperStatus::Deopt as i32;
+        }
+        let value = unsafe { slot_clone(registers, src_slot) };
+        return match object.borrow_mut().set(key, value) {
+            Ok(()) => HelperStatus::Ok as i32,
+            Err(_) => HelperStatus::Deopt as i32,
+        };
+    }
+    let shape_id = borrowed.shape.id;
+    let current_epoch = crate::shape::epoch();
+    drop(borrowed);
+    let ic_cell = unsafe { &*ic };
+    let cached = ic_cell.get();
+    let hit = cached.epoch == current_epoch && cached.shape_id == shape_id && cached.shape_id != 0;
+    if hit {
+        let obj_val = unsafe { slot_clone(registers, object_slot) };
+        let object = match &obj_val {
+            Value::Object(object) => object.clone(),
+            _ => return HelperStatus::Deopt as i32,
+        };
+        let value = unsafe { slot_clone(registers, src_slot) };
+        gc::note_edge(&obj_val, &value);
+        let mut borrowed = object.borrow_mut();
+        let offset = cached.offset as usize;
+        if offset >= borrowed.slots.len() {
+            return HelperStatus::Deopt as i32;
+        }
+        borrowed.slots[offset] = value;
+        drop(borrowed);
+        return HelperStatus::Ok as i32;
+    }
+    if !prototype_chain_allows_write(&object, &key) {
+        return HelperStatus::Deopt as i32;
+    }
+    let value = unsafe { slot_clone(registers, src_slot) };
+    gc::note_edge(&obj_val, &value);
+    // Bind the result first so the `RefMut` temporary is released at the end
+    // of the `let` statement; the learn step below re-borrows the same object.
+    let set_result = object.borrow_mut().set(key.clone(), value);
+    match set_result {
+        Ok(()) => {
+            let obj_val = unsafe { slot_clone(registers, object_slot) };
+            let object2 = match &obj_val {
+                Value::Object(object) => object.clone(),
+                _ => return HelperStatus::Ok as i32,
+            };
+            let borrowed = object2.borrow();
+            let offset = borrowed.shape.index.get(&key).copied().unwrap_or(u32::MAX);
+            let new_shape_id = borrowed.shape.id;
+            let new_epoch = crate::shape::epoch();
+            drop(borrowed);
+            ic_cell.set(crate::jit::compiler::IcEntry {
+                epoch: new_epoch,
+                shape_id: new_shape_id,
+                offset,
+            });
+            HelperStatus::Ok as i32
+        }
+        Err(_) => HelperStatus::Deopt as i32,
+    }
+}
+
 /// Entry-invariant check: `0` iff every one of the `count` registers is
 /// `undefined` (the fresh-frame value the native register model assumes).
 /// Anything else is a deopt.
@@ -1309,14 +1494,15 @@ pub unsafe extern "C" fn jit_helper_define_prop(
     let value = unsafe { slot_clone(registers, src_slot) };
     gc::note_edge(&obj_val, &value);
     let mut borrowed = object.borrow_mut();
-    let existed = borrowed.properties.contains_key(&key);
+    if borrowed.accessors.remove(&key).is_some() && !borrowed.shape.is_dictionary() {
+        borrowed.invalidate_shape();
+    }
+    let existed = borrowed.has_table_key(&key);
     if !existed {
         borrowed.property_order.push(key.clone());
     }
-    borrowed.properties.insert(key.clone(), value);
-    borrowed
-        .attributes
-        .insert(key, PropertyAttributes::ordinary());
+    borrowed.set_data_entry(key.clone(), value);
+    borrowed.attributes.insert(key, PropertyAttributes::ordinary());
     HelperStatus::Ok as i32
 }
 
@@ -1497,6 +1683,105 @@ pub unsafe extern "C" fn jit_helper_to_property_key(
     HelperStatus::Ok as i32
 }
 
+/// Thin array element read (`GetElem` specialization, stage C design D5): a
+/// Number key on an `ObjectKind::Array` receiver reads `elements[index]`
+/// directly (no `PropertyKey` construction, no hash lookup). Holes,
+/// out-of-bounds, accessors, collections and non-array receivers fall back to
+/// the full `jit_helper_get_elem` semantics via the ordinary path.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_get_elem_array(
+    registers: *mut Value,
+    dst: usize,
+    object_slot: usize,
+    key_slot: usize,
+) -> i32 {
+    if registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Value::Number(number) = (unsafe { &*registers.add(key_slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    if !number.is_finite() || *number < 0.0 || number.fract() != 0.0 || *number >= 1_000_000.0 {
+        return HelperStatus::Deopt as i32;
+    }
+    let index = *number as usize;
+    let Value::Object(object) = (unsafe { &*registers.add(object_slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let borrowed = object.borrow();
+    if borrowed.collection.is_some() || !borrowed.accessors.is_empty() {
+        return HelperStatus::Deopt as i32;
+    }
+    let ObjectKind::Array(elements) = &borrowed.kind else {
+        return HelperStatus::Deopt as i32;
+    };
+    let value = match elements.get(index) {
+        Some(Some(value)) => value.clone(),
+        _ => return HelperStatus::Deopt as i32,
+    };
+    drop(borrowed);
+    unsafe { slot_write(registers, dst, value) };
+    HelperStatus::Ok as i32
+}
+
+/// Thin array element write (`SetElem` specialization, stage C design D5): a
+/// Number key on an extensible `ObjectKind::Array` receiver writes
+/// `elements[index]` directly (growth resizes the element vec). Holes beyond
+/// `length` semantics, accessors, read-only attributes, collections and
+/// non-array receivers fall back to the full path.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_prop`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_set_elem_array(
+    vm: *mut std::ffi::c_void,
+    registers: *const Value,
+    object_slot: usize,
+    key_slot: usize,
+    src_slot: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let _ = vm;
+    let Value::Number(number) = (unsafe { &*registers.add(key_slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    if !number.is_finite() || *number < 0.0 || number.fract() != 0.0 || *number >= 1_000_000.0 {
+        return HelperStatus::Deopt as i32;
+    }
+    let index = *number as usize;
+    let Value::Object(object) = (unsafe { &*registers.add(object_slot) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let mut borrowed = object.borrow_mut();
+    if borrowed.collection.is_some() || !borrowed.extensible {
+        return HelperStatus::Deopt as i32;
+    }
+    let ObjectKind::Array(elements) = &mut borrowed.kind else {
+        return HelperStatus::Deopt as i32;
+    };
+    if elements.len() < index + 1 {
+        elements.resize(index + 1, None);
+    }
+    let value = unsafe { slot_clone(registers, src_slot) };
+    drop(borrowed);
+    // Write barrier: the array now owns `value`.
+    let obj_val = unsafe { slot_clone(registers, object_slot) };
+    gc::note_edge(&obj_val, &value);
+    let mut borrowed = object.borrow_mut();
+    let ObjectKind::Array(elements) = &mut borrowed.kind else {
+        return HelperStatus::Deopt as i32;
+    };
+    elements[index] = Some(value);
+    HelperStatus::Ok as i32
+}
+
 /// `+` fast path: String+String rope concat, Number+Number f64 add; anything
 /// else deopts (`-1`).
 ///
@@ -1513,14 +1798,20 @@ pub unsafe extern "C" fn jit_helper_add(
     if registers.is_null() {
         return HelperStatus::Deopt as i32;
     }
-    let result = {
-        let left = unsafe { &*registers.add(lhs_slot) };
-        let right = unsafe { &*registers.add(rhs_slot) };
-        match (left, right) {
-            (Value::String(a), Value::String(b)) => Value::String(a.concat(b)),
-            (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
-            _ => return HelperStatus::Deopt as i32,
+    let left = unsafe { &*registers.add(lhs_slot) };
+    let right = unsafe { &*registers.add(rhs_slot) };
+    let result = match (left, right) {
+        (Value::String(a), Value::String(b)) => {
+            // @trace REQ-BAOJS-042 in-place tail append for a uniquely-owned
+            // flat buffer (stage C design D7): `s = s + lit` reuses the rope
+            // tail's spare capacity instead of allocating a fresh node.
+            match crate::string::JsString::try_append_in_place(a, b) {
+                Some(appended) => Value::String(appended),
+                None => Value::String(a.concat(b)),
+            }
         }
+        (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
+        _ => return HelperStatus::Deopt as i32,
     };
     unsafe { slot_write(registers, dst, result) };
     HelperStatus::Ok as i32
@@ -1703,25 +1994,6 @@ pub unsafe extern "C" fn jit_helper_unary(
 }
 
 /// Reads `n_args` slot indices from `args_ptr` into owned argument values.
-unsafe fn read_call_args(
-    registers: *const Value,
-    args_ptr: *const u32,
-    n_args: usize,
-) -> Option<Vec<Value>> {
-    if n_args == 0 {
-        return Some(Vec::new());
-    }
-    if args_ptr.is_null() {
-        return None;
-    }
-    let slots = unsafe { std::slice::from_raw_parts(args_ptr, n_args) };
-    let mut args = Vec::with_capacity(n_args);
-    for &slot in slots {
-        args.push(unsafe { slot_clone(registers, slot as usize) });
-    }
-    Some(args)
-}
-
 /// Native call fast path (`Call`): reads the callee and arguments from their
 /// slots and delegates to `Vm::jit_fast_call` (`0` ok, `-1` deopt before any
 /// side effect, `-2` pending exception stored).
@@ -1741,14 +2013,19 @@ pub unsafe extern "C" fn jit_helper_call(
     if vm.is_null() || registers.is_null() {
         return HelperStatus::Deopt as i32;
     }
-    let Some(args) = (unsafe { read_call_args(registers as *const Value, args_ptr, n_args) })
-    else {
-        return HelperStatus::Deopt as i32;
-    };
     let callee = unsafe { slot_clone(registers as *const Value, function_slot) };
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let mut out = Value::Undefined;
-    let status = vm.jit_fast_call(&callee, None, &args, &mut out);
+    let status = unsafe {
+        vm.jit_fast_call_slots(
+            &callee,
+            None,
+            registers as *const Value,
+            args_ptr,
+            n_args,
+            &mut out,
+        )
+    };
     if status == 0 {
         unsafe { slot_write(registers, dst, out) };
     }
@@ -1774,15 +2051,20 @@ pub unsafe extern "C" fn jit_helper_call_method(
     if vm.is_null() || registers.is_null() {
         return HelperStatus::Deopt as i32;
     }
-    let Some(args) = (unsafe { read_call_args(registers as *const Value, args_ptr, n_args) })
-    else {
-        return HelperStatus::Deopt as i32;
-    };
     let callee = unsafe { slot_clone(registers as *const Value, function_slot) };
     let receiver = unsafe { slot_clone(registers as *const Value, this_slot) };
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let mut out = Value::Undefined;
-    let status = vm.jit_fast_call(&callee, Some(&receiver), &args, &mut out);
+    let status = unsafe {
+        vm.jit_fast_call_slots(
+            &callee,
+            Some(&receiver),
+            registers as *const Value,
+            args_ptr,
+            n_args,
+            &mut out,
+        )
+    };
     if status == 0 {
         unsafe { slot_write(registers, dst, out) };
     }

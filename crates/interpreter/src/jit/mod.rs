@@ -108,7 +108,9 @@ pub mod helpers;
 pub mod roots;
 pub mod tier;
 
-pub use compiler::{JitCode, JitCompileError, JitCompiler, chunk_shape_supported};
+pub use compiler::{
+    FrameEntryFn, JitCallTarget, JitCode, JitCompileError, JitCompiler, chunk_shape_supported,
+};
 pub use deopt::{DeoptPayload, DeoptReason, jit_deopt, take_pending_deopt};
 pub use helpers::{
     HelperStatus, jit_helper_box_null, jit_helper_box_number, jit_helper_box_undefined,
@@ -147,10 +149,15 @@ pub(crate) struct JitRuntime {
     /// (cleared on release) and are therefore not GC roots.
     pub(crate) spare_frames: Vec<Vec<Value>>,
     /// Last successful fast-call compile cache: `(program_ptr, chunk_index,
-    /// compiled_code)`. fib/function-calls hot loops repeatedly call the same
-    /// function on the same program, so this avoids a tier-map lock + Rc clone
-    /// on every call.
-    pub(crate) last_call: Option<(*const u8, u32, crate::jit::JitCode)>,
+    /// copyable target)`. The target copies the compiled entry/register-count/
+    /// constants pointer coordinates without cloning the `JitCode`'s `Rc`-held
+    /// constants slice, so the fast-call hot path allocates nothing and clones
+    /// nothing. The pointers stay valid for the life of the owning `JitCompiler`
+    /// (it retains every compiled `JitCode` in its registry; entries are never
+    /// removed). fib/function-calls hot loops repeatedly call the same function
+    /// on the same program, so this avoids a tier-map lock + Rc clone on every
+    /// call.
+    pub(crate) last_call: Option<(*const u8, u32, crate::jit::compiler::JitCallTarget)>,
 }
 
 impl JitRuntime {

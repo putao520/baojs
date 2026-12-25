@@ -1383,6 +1383,10 @@ pub fn ordinary_delete_own(object: &ObjectRef, key: &PropertyKey) -> bool {
     {
         return false;
     }
+    // @trace REQ-BAOJS-042 deleting an own data property leaves the inline
+    // slot shape tree: invalidate first (materializing slots into
+    // `properties`), then remove from the tables.
+    borrowed.invalidate_shape();
     borrowed.properties.remove(key);
     borrowed.accessors.remove(key);
     borrowed.attributes.remove(key);

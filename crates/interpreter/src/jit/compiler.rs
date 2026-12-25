@@ -32,20 +32,28 @@
 //! * **Cell locals** route reads/writes through `cell_load`/`cell_store`/
 //!   `cell_init`; their register slot is never authoritative.
 //!
-//! ## Frame ABI (10 params)
+//! ## Frame ABI (12 params)
 //!
 //! ```text
 //! extern "C" fn(registers: *mut Value, count: usize, out: *mut Value,
 //!               vm: *mut c_void, constants: *const Value, constant_count: usize,
 //!               cells: *const Option<BindingCellRef>, cell_count: usize,
-//!               upvalues: *const BindingCellRef, upvalue_count: usize) -> i32
+//!               upvalues: *const BindingCellRef, upvalue_count: usize,
+//!               params_f64: *const f64, flags: usize) -> i32
 //! ```
 //!
 //! `registers` is the interpreter frame's (or fast-call pooled) register
 //! array, which holds an owned `Value` per slot. `out` receives the owned
 //! completion value on success. Return status: `0` success, `-1` deopt
 //! (`jit_deopt` recorded the resume pc), `-2` pending JS exception stored in
-//! `Vm::jit_pending_error` by the helper that raised it.
+//! `Vm::jit_pending_error` by the helper that raised it. `params_f64` and
+//! `flags` belong to the trusted fast-call entry: when `flags` bit 0 is set
+//! the caller has filled the register array with fresh `Undefined` slots plus
+//! `Number` parameters and supplied the parameter `f64`s in `params_f64`; the
+//! generated code skips the entry guard and lowers each parameter from
+//! `params_f64[8 * i]`. With `flags == 0` (interpreter frame entry) the entry
+//! guard runs and parameters are read from the register slots through
+//! `param_number`.
 //!
 //! ## Helper imports
 //!
@@ -70,8 +78,8 @@ use std::rc::Rc;
 use baojs_bytecode::{BinaryOp, Chunk, Constant, Instruction, UnaryOp};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, FuncRef, InstBuilder, StackSlotData, StackSlotKind, UserFuncName,
-    Value, types,
+    AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlags, StackSlotData, StackSlotKind,
+    UserFuncName, Value, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, isa::OwnedTargetIsa};
@@ -89,6 +97,26 @@ use crate::string::JsString;
 
 /// Opaque handle to a compiled native chunk. `entry` is valid while the owning
 /// [`JitCompiler`] lives (the module's memory provider frees on drop).
+/// @trace REQ-BAOJS-042 one per-`GetProp`/`SetProp`-site inline-cache slot.
+/// `epoch`/`shape_id` guard the layout (the global shape epoch plus the
+/// object's shape identity); `offset` is the slot index into the object's
+/// inline slots. `shape_id == 0` marks the entry empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IcEntry {
+    pub epoch: u32,
+    pub shape_id: u32,
+    pub offset: u32,
+}
+
+impl IcEntry {
+    /// The empty (never-learned) entry.
+    pub const EMPTY: Self = Self {
+        epoch: 0,
+        shape_id: 0,
+        offset: 0,
+    };
+}
+
 #[derive(Clone, Debug)]
 pub struct JitCode {
     /// Raw entry-point address of the compiled chunk.
@@ -101,6 +129,68 @@ pub struct JitCode {
     /// `constants` pointer stays valid for the lifetime of the tier state
     /// (`JitCode` lives in `JitRuntime`, which outlives every native frame).
     pub constants: Rc<[crate::value::Value]>,
+    /// @trace REQ-BAOJS-042 per-property-site inline-cache slots, one
+    /// `Cell<IcEntry>` per `GetProp`/`SetProp` in the chunk, in bytecode
+    /// order. The generated code embeds each site's raw address as a
+    /// constant; the `Rc` keeps the buffer alive for the lifetime of the
+    /// compiled code (same ownership pattern as `constants`).
+    pub ic: Rc<Vec<std::cell::Cell<IcEntry>>>,
+}
+
+/// The typed entry pointer of the 12-parameter frame ABI documented at module
+/// level.
+pub type FrameEntryFn = unsafe extern "C" fn(
+    *mut crate::value::Value,
+    usize,
+    *mut crate::value::Value,
+    *mut std::ffi::c_void,
+    *const crate::value::Value,
+    usize,
+    *const Option<crate::value::BindingCellRef>,
+    usize,
+    *const crate::value::BindingCellRef,
+    usize,
+    *const f64,
+    usize,
+) -> i32;
+
+/// Hot fast-call target copyable without cloning the owning [`JitCode`]'s
+/// `Rc`-held constants slice. The `constants_ptr`/`constants_len` pair points
+/// at the constants array owned by a compiled `JitCode` retained in the
+/// owning [`JitCompiler`]'s registry for the lifetime of that compiler.
+#[derive(Clone, Copy, Debug)]
+pub struct JitCallTarget {
+    /// Raw entry-point address of the compiled chunk.
+    pub entry: usize,
+    /// Number of `Value` registers the frame hands in.
+    pub register_count: usize,
+    /// Pointer to the preboxed chunk constants.
+    pub constants_ptr: *const crate::value::Value,
+    /// Length of the preboxed chunk constants.
+    pub constants_len: usize,
+}
+
+impl JitCallTarget {
+    /// Copies the target coordinates of `code` without cloning its constants.
+    pub fn from_code(code: &JitCode) -> Self {
+        Self {
+            entry: code.entry,
+            register_count: code.register_count,
+            constants_ptr: code.constants.as_ptr(),
+            constants_len: code.constants.len(),
+        }
+    }
+
+    /// The typed entry pointer of this target (12-parameter frame ABI).
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`JitCode::entry_fn`].
+    pub unsafe fn entry_fn(self) -> FrameEntryFn {
+        // SAFETY: fn pointer and usize have the same representation on every
+        // supported host; validity is the caller's contract.
+        unsafe { std::mem::transmute::<usize, FrameEntryFn>(self.entry) }
+    }
 }
 
 impl JitCode {
@@ -111,10 +201,11 @@ impl JitCode {
             register_count: 0,
             chunk_id: u32::MAX,
             constants: Rc::from(Vec::new()),
+            ic: Rc::new(Vec::new()),
         }
     }
 
-    /// The typed entry pointer of the 10-parameter frame ABI documented at
+    /// The typed entry pointer of the 12-parameter frame ABI documented at
     /// module level.
     ///
     /// # Safety
@@ -124,40 +215,11 @@ impl JitCode {
     /// `Value`s for the duration of the call; `out` must point to
     /// uninitialised storage the callee may write on success; `vm` must be the
     /// owning `Vm` (or null in unit tests that never reach VM helpers);
-    /// `constants`/`cells`/`upvalues` must stay valid for the call duration.
-    pub unsafe fn entry_fn(
-        self,
-    ) -> unsafe extern "C" fn(
-        *mut crate::value::Value,
-        usize,
-        *mut crate::value::Value,
-        *mut std::ffi::c_void,
-        *const crate::value::Value,
-        usize,
-        *const Option<crate::value::BindingCellRef>,
-        usize,
-        *const crate::value::BindingCellRef,
-        usize,
-    ) -> i32 {
-        // SAFETY: fn pointer and usize have the same representation on every
-        // supported host; validity is the caller's contract.
-        unsafe {
-            std::mem::transmute::<
-                usize,
-                unsafe extern "C" fn(
-                    *mut crate::value::Value,
-                    usize,
-                    *mut crate::value::Value,
-                    *mut std::ffi::c_void,
-                    *const crate::value::Value,
-                    usize,
-                    *const Option<crate::value::BindingCellRef>,
-                    usize,
-                    *const crate::value::BindingCellRef,
-                    usize,
-                ) -> i32,
-            >(self.entry)
-        }
+    /// `constants`/`cells`/`upvalues` must stay valid for the call duration;
+    /// `params_f64` must point to one `f64` per chunk parameter when `flags`
+    /// bit 0 is set (and may be null otherwise).
+    pub unsafe fn entry_fn(self) -> FrameEntryFn {
+        JitCallTarget::from_code(&self).entry_fn()
     }
 }
 
@@ -283,8 +345,20 @@ static HELPERS: &[(&str, &[PType], Option<PType>)] = &[
         &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
         Some(PI32),
     ),
+    (
+        "get_prop_ic",
+        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
+        Some(PI32),
+    ),
+    (
+        "set_prop_ic",
+        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
+        Some(PI32),
+    ),
     ("get_elem", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
     ("set_elem", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("get_elem_array", &[PPtr, PPtr, PPtr, PPtr], Some(PI32)),
+    ("set_elem_array", &[PPtr, PPtr, PPtr, PPtr, PPtr], Some(PI32)),
     ("to_property_key", &[PPtr, PPtr, PPtr], Some(PI32)),
     ("add", &[PPtr, PPtr, PPtr, PPtr], Some(PI32)),
     ("binary", &[PPtr, PPtr, PI32, PPtr, PPtr], Some(PI32)),
@@ -354,6 +428,10 @@ fn helper_address(name: &str) -> *const u8 {
         "get_prop" => helper_fns::jit_helper_get_prop as *const () as *const u8,
         "set_prop" => helper_fns::jit_helper_set_prop as *const () as *const u8,
         "define_prop" => helper_fns::jit_helper_define_prop as *const () as *const u8,
+        "get_prop_ic" => helper_fns::jit_helper_get_prop_ic as *const () as *const u8,
+        "get_elem_array" => helper_fns::jit_helper_get_elem_array as *const () as *const u8,
+        "set_elem_array" => helper_fns::jit_helper_set_elem_array as *const () as *const u8,
+        "set_prop_ic" => helper_fns::jit_helper_set_prop_ic as *const () as *const u8,
         "get_elem" => helper_fns::jit_helper_get_elem as *const () as *const u8,
         "set_elem" => helper_fns::jit_helper_set_elem as *const () as *const u8,
         "to_property_key" => helper_fns::jit_helper_to_property_key as *const () as *const u8,
@@ -482,7 +560,22 @@ impl JitCompiler {
                 ),
             })
             .collect();
-        let compiled = self.compile_inner(chunk, &analysis, &constants);
+        let ic_count = chunk
+            .instructions
+            .iter()
+            .filter(|instruction| {
+                matches!(
+                    instruction,
+                    Instruction::GetProp { .. } | Instruction::SetProp { .. }
+                )
+            })
+            .count();
+        let ic: Rc<Vec<std::cell::Cell<IcEntry>>> = Rc::new(
+            (0..ic_count)
+                .map(|_| std::cell::Cell::new(IcEntry::EMPTY))
+                .collect(),
+        );
+        let compiled = self.compile_inner(chunk, &analysis, &constants, Rc::clone(&ic));
         self.context.clear();
         compiled
     }
@@ -492,12 +585,13 @@ impl JitCompiler {
         chunk: &Chunk,
         analysis: &Analysis,
         constants: &Rc<[crate::value::Value]>,
+        ic: Rc<Vec<std::cell::Cell<IcEntry>>>,
     ) -> Result<JitCode, JitCompileError> {
         let chunk_id = self.next_chunk_id;
         self.next_chunk_id = self.next_chunk_id.wrapping_add(1).max(1);
         let pointer_type = self.module.target_config().pointer_type();
         let mut signature = self.module.make_signature();
-        for _ in 0..10 {
+        for _ in 0..12 {
             signature.params.push(AbiParam::new(pointer_type));
         }
         signature.returns.push(AbiParam::new(types::I32));
@@ -533,6 +627,7 @@ impl JitCompiler {
                 &refs,
                 pointer_type,
                 register_count,
+                ic.as_ptr() as usize,
             );
             if let Err(error) = build_result {
                 // Abandon the half-built function and reset the builder
@@ -549,7 +644,11 @@ impl JitCompiler {
         let mut control_plane = ControlPlane::default();
         self.context
             .compile(self.module.isa(), &mut control_plane)
-            .map_err(|error| JitCompileError::Cranelift(error.inner.to_string()))?;
+            .map_err(|error| {
+                // Debug of the kind carries the per-location VerifierError
+                // details that the Display summary ("Verifier errors") drops.
+                JitCompileError::Cranelift(format!("{:?}", error.inner))
+            })?;
         let (bytes, alignment, relocs) = {
             let compiled = self
                 .context
@@ -578,6 +677,7 @@ impl JitCompiler {
             register_count,
             chunk_id,
             constants: Rc::clone(constants),
+            ic,
         };
         self.compiled.insert(chunk_id, code.clone());
         Ok(code)
@@ -600,6 +700,7 @@ fn build_function(
     refs: &HelperRefs,
     pointer_type: types::Type,
     register_count: usize,
+    ic_base: usize,
 ) -> Result<(), JitCompileError> {
     let entry_block = builder.create_block();
     builder.switch_to_block(entry_block);
@@ -614,6 +715,8 @@ fn build_function(
     let cell_count_param = block_params[7];
     let upvalues_param = block_params[8];
     let upvalue_count_param = block_params[9];
+    let params_f64_param = block_params[10];
+    let flags_param = block_params[11];
     let _ = block_params[5]; // constant_count: unused by the generated code
 
     if analysis.blocks.is_empty() {
@@ -639,15 +742,23 @@ fn build_function(
         builder.def_var(var, placeholder);
         vars.push(var);
     }
-    // Parameter registers: read the Number values the entry guard certifies.
-    for index in 0..chunk.parameters as usize {
-        let slot = slot_i(builder, pointer_type, index);
-        let call = builder
-            .ins()
-            .call(refs.get("param_number"), &[registers_param, slot]);
-        let value = builder.inst_results(call)[0];
-        builder.def_var(vars[index], value);
-    }
+    // Fast-call trust flag: bit 0 set means the caller prepared a fresh frame
+    // (all registers `Undefined` plus `Number` parameters) and handed the
+    // parameter `f64`s in `params_f64`, so the entry guard is unnecessary and
+    // each parameter is loaded straight from its `params_f64` slot.
+    let one_usize = slot_i(builder, pointer_type, 1);
+    let trusted_bits = builder.ins().band(flags_param, one_usize);
+    let zero_usize = slot_i(builder, pointer_type, 0);
+    let trusted = builder
+        .ins()
+        .icmp(IntCC::NotEqual, trusted_bits, zero_usize);
+
+    let entry_deopt_block = builder.create_block();
+    let fallthrough_deopt_block = builder.create_block();
+    let clif_blocks: Vec<Block> = (0..analysis.blocks.len())
+        .map(|_| builder.create_block())
+        .collect();
+    let first_block = clif_blocks[0];
 
     let ctx = Ctx {
         chunk,
@@ -666,21 +777,35 @@ fn build_function(
         status_var: builder.declare_var(types::I32),
         slow_paths: std::cell::RefCell::new(Vec::new()),
         throw_block: builder.create_block(),
+        ic_base,
+        ic_next: std::cell::Cell::new(0),
     };
     let zero_status = iconst_i32(builder, 0);
     builder.def_var(ctx.status_var, zero_status);
 
-    let entry_deopt_block = builder.create_block();
-    let fallthrough_deopt_block = builder.create_block();
-    let clif_blocks: Vec<Block> = (0..analysis.blocks.len())
-        .map(|_| builder.create_block())
-        .collect();
-    let first_block = clif_blocks[0];
+    // Entry dispatch: the fast-call driver sets `flags` bit 0 after filling the
+    // register array with fresh `Undefined` slots plus `Number` parameters and
+    // handing the parameter `f64`s in `params_f64`. The trusted path skips the
+    // entry invariant guard; the untrusted (interpreter) path keeps the
+    // original guard so it can deopt on a mismatched fresh frame. The two
+    // parameter-loading paths merge at `params_block` and converge to
+    // `first_block`.
+    let trusted_block = builder.create_block();
+    let guard_block = builder.create_block();
+    let params_block = builder.create_block();
+    builder
+        .ins()
+        .brif(trusted, trusted_block, &[], guard_block, &[]);
 
-    // Entry invariant guard: parameters are Numbers and every other register
-    // is Undefined (fresh frame). A failed guard deopts with resume pc 0 —
-    // sound because native code has not modified any state at this point, and
-    // the driver rejects the chunk so no retry loop forms.
+    // Trusted path: jump into the shared parameter dispatch.
+    builder.switch_to_block(trusted_block);
+    builder.ins().jump(params_block, &[]);
+
+    // Guarded path (interpreter frame entry): parameters are Numbers and every
+    // other register is Undefined (fresh frame). A failed guard deopts with
+    // resume pc 0 — sound because native code has not modified any state at
+    // this point, and the driver rejects the chunk so no retry loop forms.
+    builder.switch_to_block(guard_block);
     let guard_status = if chunk.parameters == 0 {
         let call = builder
             .ins()
@@ -698,10 +823,50 @@ fn build_function(
     let guard_ok = builder.ins().icmp(IntCC::Equal, guard_status, zero);
     builder
         .ins()
-        .brif(guard_ok, first_block, &[], entry_deopt_block, &[]);
+        .brif(guard_ok, params_block, &[], entry_deopt_block, &[]);
 
     builder.switch_to_block(entry_deopt_block);
     emit_deopt_return(builder, refs, DeoptReason::EntryInvariant, 0);
+
+    // Parameter register dispatch. On the trusted path each parameter is a
+    // direct `params_f64[8 * i]` load; on the guarded path it is read from the
+    // frame register slot by `param_number`. The two arms merge through an
+    // `F64` block parameter, mirroring the `BinaryOp::Rem`
+    // int_block/helper_block/merge_block diamond.
+    builder.switch_to_block(params_block);
+    for index in 0..chunk.parameters as usize {
+        let trusted_param_block = builder.create_block();
+        let helper_param_block = builder.create_block();
+        let merge_param_block = builder.create_block();
+        builder.append_block_param(merge_param_block, types::F64);
+        builder
+            .ins()
+            .brif(trusted, trusted_param_block, &[], helper_param_block, &[]);
+
+        builder.switch_to_block(trusted_param_block);
+        let offset = (8 * index) as i32;
+        let loaded = builder
+            .ins()
+            .load(types::F64, MemFlags::trusted(), params_f64_param, offset);
+        builder
+            .ins()
+            .jump(merge_param_block, &[BlockArg::from(loaded)]);
+
+        builder.switch_to_block(helper_param_block);
+        let slot = slot_i(builder, pointer_type, index);
+        let call = builder
+            .ins()
+            .call(refs.get("param_number"), &[registers_param, slot]);
+        let value = builder.inst_results(call)[0];
+        builder
+            .ins()
+            .jump(merge_param_block, &[BlockArg::from(value)]);
+
+        builder.switch_to_block(merge_param_block);
+        let merged = builder.block_params(merge_param_block)[0];
+        builder.def_var(vars[index], merged);
+    }
+    builder.ins().jump(first_block, &[]);
 
     let n = chunk.instructions.len();
     for (block_index, block) in analysis.blocks.iter().enumerate() {
@@ -778,6 +943,11 @@ struct Ctx<'a> {
     slow_paths: std::cell::RefCell<Vec<(usize, Block, Block)>>,
     /// Shared `return -2` block for pending JS exceptions.
     throw_block: Block,
+    /// Base address of this function's IC slot array (0 when none). Per-site
+    /// pointers are `ic_base + site_index * size_of::<Cell<IcEntry>>()`.
+    ic_base: usize,
+    /// Per-function counter assigning IC site indices in bytecode order.
+    ic_next: std::cell::Cell<usize>,
 }
 
 impl Ctx<'_> {
@@ -1403,8 +1573,12 @@ fn lower_native(
             let name_idx = slot_i(builder, pointer_type, *name as usize);
             let dst_slot = ctx.slot(builder, *dst);
             let object_slot = ctx.slot(builder, *object);
+            let site = ctx.ic_next.get();
+            ctx.ic_next.set(site + 1);
+            let ic_addr = ctx.ic_base + site * std::mem::size_of::<std::cell::Cell<IcEntry>>();
+            let ic_ptr = builder.ins().iconst(pointer_type, ic_addr as i64);
             let call = builder.ins().call(
-                ctx.refs.get("get_prop"),
+                ctx.refs.get("get_prop_ic"),
                 &[
                     ctx.vm_param,
                     ctx.registers_param,
@@ -1412,25 +1586,45 @@ fn lower_native(
                     object_slot,
                     ctx.constants_param,
                     name_idx,
+                    ic_ptr,
                 ],
             );
             finish_fallible(builder, ctx, pc, call);
             Ok(false)
         }
-        Instruction::SetProp { object, name, src }
-        | Instruction::DefineProp { object, name, src } => {
-            let helper: &'static str = if matches!(instruction, Instruction::DefineProp { .. }) {
-                "define_prop"
-            } else {
-                "set_prop"
-            };
+        Instruction::SetProp { object, name, src } => {
+            ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
+            ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
+            let name_idx = slot_i(builder, pointer_type, *name as usize);
+            let object_slot = ctx.slot(builder, *object);
+            let src_slot = ctx.slot(builder, *src);
+            let site = ctx.ic_next.get();
+            ctx.ic_next.set(site + 1);
+            let ic_addr = ctx.ic_base + site * std::mem::size_of::<std::cell::Cell<IcEntry>>();
+            let ic_ptr = builder.ins().iconst(pointer_type, ic_addr as i64);
+            let call = builder.ins().call(
+                ctx.refs.get("set_prop_ic"),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    object_slot,
+                    ctx.constants_param,
+                    name_idx,
+                    src_slot,
+                    ic_ptr,
+                ],
+            );
+            finish_fallible(builder, ctx, pc, call);
+            Ok(false)
+        }
+        Instruction::DefineProp { object, name, src } => {
             ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
             ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
             let name_idx = slot_i(builder, pointer_type, *name as usize);
             let object_slot = ctx.slot(builder, *object);
             let src_slot = ctx.slot(builder, *src);
             let call = builder.ins().call(
-                ctx.refs.get(helper),
+                ctx.refs.get("define_prop"),
                 &[
                     ctx.vm_param,
                     ctx.registers_param,
@@ -1449,6 +1643,24 @@ fn lower_native(
             let dst_slot = ctx.slot(builder, *dst);
             let object_slot = ctx.slot(builder, *object);
             let key_slot = ctx.slot(builder, *key);
+            // Stage C D5: array-element specialization first (thin helper, no
+            // PropertyKey construction); the ordinary element path remains the
+            // fallthrough for every non-array receiver or key.
+            let array_call = builder.ins().call(
+                ctx.refs.get("get_elem_array"),
+                &[ctx.registers_param, dst_slot, object_slot, key_slot],
+            );
+            let array_status = builder.inst_results(array_call)[0];
+            let zero_status = iconst_i32(builder, 0);
+            let array_ok = builder
+                .ins()
+                .icmp(IntCC::Equal, array_status, zero_status);
+            let generic_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder
+                .ins()
+                .brif(array_ok, done_block, &[], generic_block, &[]);
+            builder.switch_to_block(generic_block);
             let call = builder.ins().call(
                 ctx.refs.get("get_elem"),
                 &[
@@ -1460,6 +1672,8 @@ fn lower_native(
                 ],
             );
             finish_fallible(builder, ctx, pc, call);
+            builder.ins().jump(done_block, &[]);
+            builder.switch_to_block(done_block);
             Ok(false)
         }
         Instruction::SetElem { object, key, src } => {
@@ -1469,6 +1683,30 @@ fn lower_native(
             let object_slot = ctx.slot(builder, *object);
             let key_slot = ctx.slot(builder, *key);
             let src_slot = ctx.slot(builder, *src);
+            // Stage C D5: array-element specialization first (thin helper, no
+            // PropertyKey construction); the ordinary element path remains the
+            // fallthrough for every non-array receiver or key.
+            let array_call = builder.ins().call(
+                ctx.refs.get("set_elem_array"),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    object_slot,
+                    key_slot,
+                    src_slot,
+                ],
+            );
+            let array_status = builder.inst_results(array_call)[0];
+            let zero_status = iconst_i32(builder, 0);
+            let array_ok = builder
+                .ins()
+                .icmp(IntCC::Equal, array_status, zero_status);
+            let generic_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder
+                .ins()
+                .brif(array_ok, done_block, &[], generic_block, &[]);
+            builder.switch_to_block(generic_block);
             let call = builder.ins().call(
                 ctx.refs.get("set_elem"),
                 &[
@@ -1480,6 +1718,8 @@ fn lower_native(
                 ],
             );
             finish_fallible(builder, ctx, pc, call);
+            builder.ins().jump(done_block, &[]);
+            builder.switch_to_block(done_block);
             Ok(false)
         }
         Instruction::ToPropertyKey { dst, src } => {
@@ -1846,7 +2086,68 @@ fn lower_binary(
             BinaryOp::Sub => Ok(builder.ins().fsub(left, right)),
             BinaryOp::Mul => Ok(builder.ins().fmul(left, right)),
             BinaryOp::Div => Ok(builder.ins().fdiv(left, right)),
-            BinaryOp::Rem => Ok(call_binary_helper(builder, refs.get("rem"), left, right)),
+            BinaryOp::Rem => {
+                // Integer remainder fast path (stage C design §4.2 E / §4.3):
+                // Guard (both operands): integral (fcvt roundtrip through I32) and
+                // strictly inside (-2^31, 2^31) — the strict lower bound excludes
+                // i32::MIN so `srem` never traps on the INT_MIN/-1 quotient
+                // overflow that only `sdiv` documents; the roundtrip rejects
+                // NaN/±∞/non-integers (saturation would not roundtrip). The
+                // divisor must additionally be nonzero because `srem` traps on a
+                // zero divisor. When all pass, `srem` on the exact i32 operands
+                // equals IEEE fmod bit-for-bit for nonzero remainders; `fcopysign`
+                // then copies the dividend's sign onto ±0 so the zero remainder
+                // matches fmod semantics exactly. Any failed guard — NaN/±∞/
+                // non-integer/out-of-range/zero divisor/INT_MIN dividend — falls
+                // back to the helper (fmod).
+                let neg_bound = builder.ins().f64const(-2_147_483_648.0);
+                let pos_bound = builder.ins().f64const(2_147_483_648.0);
+                let left_ge = builder.ins().fcmp(FloatCC::GreaterThan, left, neg_bound);
+                let left_lt = builder.ins().fcmp(FloatCC::LessThan, left, pos_bound);
+                let left_in_range = builder.ins().band(left_ge, left_lt);
+                let right_ge = builder.ins().fcmp(FloatCC::GreaterThan, right, neg_bound);
+                let right_lt = builder.ins().fcmp(FloatCC::LessThan, right, pos_bound);
+                let right_in_range = builder.ins().band(right_ge, right_lt);
+
+                let left_i32 = builder.ins().fcvt_to_sint_sat(types::I32, left);
+                let right_i32 = builder.ins().fcvt_to_sint_sat(types::I32, right);
+                let left_roundtrip = builder.ins().fcvt_from_sint(types::F64, left_i32);
+                let right_roundtrip = builder.ins().fcvt_from_sint(types::F64, right_i32);
+                let left_roundtrip_ok = builder.ins().fcmp(FloatCC::Equal, left_roundtrip, left);
+                let right_roundtrip_ok = builder.ins().fcmp(FloatCC::Equal, right_roundtrip, right);
+                let right_is_zero = builder.ins().f64const(0.0);
+                let divisor_nonzero = builder.ins().fcmp(FloatCC::NotEqual, right, right_is_zero);
+
+                let left_ok = builder.ins().band(left_in_range, left_roundtrip_ok);
+                let right_ok = builder.ins().band(right_in_range, right_roundtrip_ok);
+                let both_ok = builder.ins().band(left_ok, right_ok);
+                let fast = builder.ins().band(both_ok, divisor_nonzero);
+
+                let int_block = builder.create_block();
+                let helper_block = builder.create_block();
+                let merge_block = builder.create_block();
+                builder.append_block_param(merge_block, types::F64);
+                builder.ins().brif(fast, int_block, &[], helper_block, &[]);
+                builder.switch_to_block(int_block);
+                let rem_i32 = builder.ins().srem(left_i32, right_i32);
+                let rem_f64 = builder.ins().fcvt_from_sint(types::F64, rem_i32);
+                // IEEE fmod keeps the dividend's sign: a zero remainder must
+                // be -0.0 when the dividend is -0.0 or negative, and srem/
+                // fcvt_from_sint alone would emit +0.0. fcopysign is a no-op
+                // for nonzero remainders, so the result stays exact for every
+                // case in the guard domain (0.0 % 2 -> +0.0, -0.0 % 2 -> -0.0).
+                let fast_result = builder.ins().fcopysign(rem_f64, left);
+                builder
+                    .ins()
+                    .jump(merge_block, &[BlockArg::from(fast_result)]);
+                builder.switch_to_block(helper_block);
+                let helper_result = call_binary_helper(builder, refs.get("rem"), left, right);
+                builder
+                    .ins()
+                    .jump(merge_block, &[BlockArg::from(helper_result)]);
+                builder.switch_to_block(merge_block);
+                Ok(builder.block_params(merge_block)[0])
+            }
             BinaryOp::Pow => Ok(call_binary_helper(builder, refs.get("pow"), left, right)),
             BinaryOp::BitAnd => {
                 let li = lower_to_int32(builder, refs, left);
