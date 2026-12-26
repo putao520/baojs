@@ -1,11 +1,20 @@
 # Proposal (jit-gate-helper-fast-paths)
 
 ## Why
-Stage-C 现有 8/16 6.2 gate 通过（arith-loop、bitwise-loop、compare-branch 与 sm153 全部通过），剩余 5 条 boa 线（fib-recursion 3.81×、function-calls 4.02×、string-concat 4.27×、array-index 1.93×、object-property 1.48×）根因已取证：每次属性/元素操作固有 1-3 次 FFI helper 调用开销 (~30-140ns/调用)，达不到 10× 门槛。现有测证已覆盖全局非 Number 绑定每次迭代均走完整查找路径（PropertyKey 构造+FxHashMap 查找），而非 IC 命中路径瓶颈。文件级证据（`bench/cases.json` 字节码取证）显示：字符串、属性、数组每次迭代都重复构造 PropertyKey、做哈希查找、RefCell 借用；全局变量读写每次均走完整查找而非 IC 命中路径，这直接导致帮助调用成本决定比例。已验证的 Stage-C fast paths（整数 %、薄 fast-call、shape+IC、数组元素、字符串追加）均在 farm 具备零回归；任务目标是实施 helper 级微调与 fast-first 命中路径精修，使 5 条线在 helper 边界内可达 10×，数据落地后再议是否解除 4.1b arena 迁移暂缓。
+Stage-C 现有 11/16 6.2 gate 通过（arith-loop、bitwise-loop、compare-branch 与 sm153 全部通过），剩余 5 条 boa 线（fib-recursion 3.81×、function-calls 4.02×、string-concat 4.28×、array-index 1.93×、object-property 1.48×）未达 ≥10×。
+
+**更正（2026-12-26 晚间）**：此前的字节码取证使用的是未包裹的顶层源码，结论有误。性能门实际执行的是 `--bench-wrapped` 的包裹形态 `(function(){ for (var __i …) { <源码> } })()`（`crates/harness/src/main.rs:1478` `oracle_wrapper_script` 实读确认），用例源码里的 `var` 是函数局部寄存器，热循环中没有 `GetGlobal`/`SetGlobal`。因此「非 Number 全局绑定每次走完整查找路径」**不是**这五条线的瓶颈。这也与 `cfg.rs:293-297` 中 `SetGlobal` 被分类为去优化、而 arith-loop 仍以 25.6× 原生执行的事实一致。
+
+当前成立的瓶颈候选（均待包裹形态字节码与 perf 取证确认，当前为假设）：
+1. `jit_helper_get_prop_ic` / `jit_helper_set_prop_ic` 命中路径的开销：命中判断前的哈希查找、双份 `Rc clone`/`RefCell borrow`，每次属性访问 1–3 次 FFI 调用。
+2. `jit_helper_binary` 的字符串 `Add` 是否走到 `append_owned`（取决于包裹形态下 `dst` 是否等于 `lhs` 寄存器），否则每次新建 rope 节点。
+3. fast-call 框架的 per-call 开销（fib-recursion / function-calls），待 farm perf 分项。
+
+这些是 helper 层可处理的缺口（不需要改动 Value 的内存布局），由本 change 承接。已验证的 Stage-C fast paths（整数 %、薄 fast-call、shape+IC、数组元素、字符串追加）均在 farm 具备零回归；任务目标是实施 helper 级微调与 fast-first 命中路径精修，使 5 条线在 helper 边界内可达 10×，数据落地后再议是否解除 4.1b arena 迁移暂缓。
 
 ## What Changes
 
-### 依据现有 Stage-C 落地成果的 helper 级优化
+### 依据现有 Stage-C 落地成果的 helper 级优化（按更正后的瓶颈候选）
 
 - **jit_helper_get_prop_ic 命中路径**：IC 命中时读 `slots[offset]` 直接写入，跳过 `fast_get_property` 与 `object.borrow_mut().set()` 环；只在 miss 时才回落全路径。
 - **jit_helper_set_prop_ic 命中路径**：IC 命中时直接 `borrowed.slots[offset] = value`，在 miss 时回落 `object.borrow_mut().set()` 与 learn 步骤。
@@ -22,7 +31,7 @@ Stage-C 现有 8/16 6.2 gate 通过（arith-loop、bitwise-loop、compare-branch
 ### Capabilities
 
 #### New Capabilities
-- `jit-global-value-cache`：全局绑定 IC 覆盖所有 value 种类（Number、Object、String、Array、Function）的读写，IC 命中路径不构造 PropertyKey、不做哈希查找，仅比较 epoch+shape_id+offset，miss 时才慢路径。所覆盖 workload：fib-recursion、function-calls、string-concat、array-index、object-property。
+- `jit-global-value-cache`：全局绑定 IC 覆盖所有 value 种类（Number、Object、String、Array、Function）的读写，IC 命中路径不构造 PropertyKey、不做哈希查找，仅比较 epoch+shape_id+offset，miss 时才慢路径。**定位（更正后）**：这是一项面向真实代码中全局访问的一般能力；性能门的包裹形态下热循环不访问全局变量，所以它不是 5 条 boa 线的直接杠杆（此前「所覆盖 workload：fib-recursion、…」的表述有误，已撤回）。
 
 ### Modified Capabilities
 （无：已有 REQ-BAOJS-011/018 门槛不变，本 change 以新 REQ-BAOJS-042 承载架构授权；gate 16/16 需要 helper 级微调 + 实测后再议 Tier-2。）

@@ -37,6 +37,11 @@ See proposal.md — Why; specs/jit-global-value-cache/spec.md — 行为契约�
 - 备选：CLIF 直读写全局 slots——拒绝：`Value` 为 `repr(Rust)`，布局无稳定契约。
 - ECMA-262 锚：`§10.2.x` CreateGlobalVarBinding / `§8.6.x` object internal methods（普通
   `[[Get]]` / `[[Set]]`），`test262` 对全局重绑定 / `delete` / `defineProperty` 的语义矩阵。
+- **定位更正（2026-12-26 晚间）**：性能门的包裹形态（`oracle_wrapper_script`，`harness/src/main.rs:1478`）
+  下热循环的变量是局部寄存器，不访问全局；`SetGlobal` 在 `cfg.rs:293-297` 中分类为去优化，
+  本波不改（无全路径 `set_global` helper、不改 `ic_count` 过滤、不改 `cfg.rs`）。
+  D1 是面向真实代码全局访问的一般能力，**不是 5 条 boa 线的直接杠杆**；gate 相关的候选项
+  是 D2 / D4 / D5（待包裹形态取证确认）。
 
 ### D2. IC fast-first 命中路径
 属性/全局 IC 重构为「先校验缓存条目再访问槽位」：
@@ -85,6 +90,9 @@ GC 安全：取出的 `Value` 在 helper 内为 owned local（external root）�
 
 ## Open Questions
 
+- **包裹形态取证（本波首要待办）**：性能门实际执行的脚本是 `oracle_wrapper_script` 的包裹形态，
+  其字节码（局部寄存器 + `Binary`/`GetProp`/`SetProp`/`Call` 的具体寄存器形态）尚未导出。
+  D2 / D4 / D5 的收益估计都要以该取证为前提；在取证完成前，三项均为假设。
 - D5 perf 归因若显示 per-call 成本主体在 callee 自身执行（非框架），裁剪上限按数据重估。
 - 若 Wave G1+G2+G3 全部落地后仍有线未达 10×：按 AC06 证据纪律登记「架构边界残留」并申请
-  解除 4.1b arena 迁移暂缓（预期该线下一次升级即可全部闭合）。
+  解除 4.1b arena 迁移暂缓。
