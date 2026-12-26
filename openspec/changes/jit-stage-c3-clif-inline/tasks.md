@@ -9,6 +9,10 @@ REQ 锚：REQ-BAOJS-042（groundedIn → PRD-REQ-BAOJS-019）。授权：用户 
 
 ## 2. W2 — CLIF 内联属性与元素
 - [ ] 2.1 `jit/compiler.rs`：GetProp/SetProp 命中路径生成 shape 守卫 + 偏移读写；miss 进 helper。验收：差分用例（形状变更/字典模式/accessor）全绿；object-property 中位数提升。
+  - **2026-12-26 W2a peephole 落地（commit `826915d`，farm 验证）**：`compute_c3_w2a_peepholes` + `Peepholes`（`load_forward`/`skip_loadreg`/`deopt_repairs`/`topk_elided`/`skip_topk`）：
+    - A（LoadReg slot forwarding）：单用 LoadReg 的只读消费者（同块、8 指令内、非块首、R 单 def 单 use 全 chunk）跳过 `slot_copy` FFI，消费者直接读 S 的 SSA var；deopt resume 点 `p+1..=consumer` 经 `emit_deopt_repairs` 补 `slot_copy` 修复；`add_take` fusion 命中者不被 forwarding（fused 判定只用 raw 寄存器）。
+    - B（Number ToPropertyKey elision）：`ToPropertyKey{src:S Number}` 紧邻 `GetElem`/`SetElem`（key==K）时 elide，消费者直接用 S 的 f64 走 `array_read_number`/`array_write_number`；消费调用 `finish_fallible_at(..., Some(t_k))` 使 deopt resume 回 ToPropertyKey pc 让解释器重新 materialise K；中间指令必须 infallible（`instruction_infallible`）。
+    - farm 验证：`cargo check -p baojs-interpreter --features jit` RC=0，`jit_differential` **48 passed / 0 failed**，`rustfmt --edition 2024 --check` RC=0。bench 三轮中位数待 5.1；2.1 完整 CLIF shape-guard 内联与 2.2 尚未做。
 - [ ] 2.2 数组 packed-double/general 两种表示 + GetElem/SetElem 内联。验收：差分（hole/越界/非数字元素）全绿；array-index 中位数提升。
 
 ## 3. W3 — 基线层
