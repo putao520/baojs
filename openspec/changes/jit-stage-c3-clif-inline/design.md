@@ -38,3 +38,11 @@ See proposal.md — Why. Evidence: `docs/bench-parity-jit-stage-c-2026-12-25.md`
 ## Open Questions
 - D1 选 NaN-boxing 还是 tag+payload：W1 首片用两版微基准对比后定。
 - 基线层的编译耗时预算：W3 实测后定。
+
+### D2a. W2.1-lite：在 24 字节 `repr(C, u8)` 布局上直接内联 IC 命中路径（Number 槽位）
+W1.0 已把 `Value` 钉为 `#[repr(C, u8)]`（`value::layout`：tag 在 0，payload 在 8，size 24），CLIF 已能按常量偏移读 tag/payload。D2 的完整形态（任意槽位值 + GC 句柄）依赖 W1.1 的 64 位表示；在它落地前，先做不改变所有权模型的子集：
+- **只内联槽位值为 `Number` 的命中路径**：读/写都只是 tag+f64 的位拷贝，不触碰 `Rc` 计数、不需要写屏障（数值无边）。
+- **对象内部偏移用运行期探针取得并烘焙为 CLIF 常量**（不依赖 `repr(Rust)` 布局假设）：`RcBox<T>` 的 value 偏移、`RefCell<JsObject>` 的 value 偏移与 borrow 标志偏移、`JsObject.shape`/`JsObject.slots` 的 `Vec` ptr/len 偏移，全部由一次 `jit_object_layout_probe()` 用真实对象测出（同 E9 `payload_offset_is_identical_for_every_payload_variant` 的测法），再 `iconst` 进生成代码；`Shape.id` 用 `offset_of!`（公开字段）。
+- **守卫链**：对象槽 tag==`TAG_OBJECT` → `RcBox`→`RefCell` borrow 标志==0 → `shape.id`==IC 缓存 → 全局 `epoch`==IC 缓存 → `offset < slots.len` → 槽位 tag==`TAG_NUMBER`。任一失败走现有 `get_prop_ic`/`set_prop_ic` 全路径（语义零变）。
+- **命中时**：GetProp 把 f64 写入 dst 的 SSA var 并直接按偏移写 dst 槽（tag+f64，不经 `set_register` FFI）；SetProp 把 src 的 f64+tag 直接写进 `slots[offset]`（旧值必须是 Number 才内联，否则交 helper 处理旧值 drop 与屏障）。
+- 目标是消掉每次迭代 2 次 helper 往返（object-property 当前 1.76× boa）；不承诺单独过 10× 线，下游 `Add` helper 与 64 位表示由 W1.1/W2 后续承接。
