@@ -3,6 +3,11 @@
 REQ-BAOJS-042 关联：SPEC/02-SYSTEM.html（REQ-BAOJS-042，groundedIn → PRD-REQ-BAOJS-019）；
 门：16/16 gate_pass:true（不 re-baseline），farm 单路 V。
 
+## 0. Wave 0 — 包裹形态取证（G1 的前提）
+
+- [ ] 0.1 用 `--bench-wrapped` 的真实包裹形态（`(function(){ for (var __i…) { <源码> } })()`，`harness/src/main.rs:1478` `oracle_wrapper_script`）导出 5 条失败线的字节码，确认每条线的每迭代指令序列（局部寄存器形态、`Binary`/`GetProp`/`SetProp`/`Call` 的 dst/lhs 关系）。写域：`tests/jit_differential.rs` 的临时 dump 用例（执行后删除，不入提交）。验收：导出清单落盘到本文件 checkpoint 注记；归因以该取证为准。
+  **派发状态（2026-12-26）**：待 G1 改动落盘后在 farm 执行（工作树含 E1/E3 在途改动，先跑会编译失败）。
+
 ## 1. IC 命中路径 fast-first（helpers.rs）
 
 - [ ] 1.1 `jit_helper_get_prop_ic` 命中路径：先校验 epoch+shape_id+offset，命中时直接读 `slots[offset]` 写入 dst，不走 `fast_get_property` 与 `object.borrow_mut().set()`；miss 路径走普通 `[[Get]]` 并 learn；命中路径增加 `slots.get(offset)` 边界检查。
