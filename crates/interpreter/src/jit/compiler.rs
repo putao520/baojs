@@ -101,6 +101,7 @@ use crate::string::JsString;
 /// `epoch`/`shape_id` guard the layout (the global shape epoch plus the
 /// object's shape identity); `offset` is the slot index into the object's
 /// inline slots. `shape_id == 0` marks the entry empty.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IcEntry {
     pub epoch: u32,
@@ -1078,6 +1079,7 @@ fn build_function(
         throw_block: builder.create_block(),
         ic_base,
         ic_next: std::cell::Cell::new(0),
+        obj_layout: helper_fns::object_layout(),
         load_forward: peepholes.load_forward,
         skip_loadreg: peepholes.skip_loadreg,
         deopt_repairs: peepholes.deopt_repairs,
@@ -1255,6 +1257,8 @@ struct Ctx<'a> {
     ic_base: usize,
     /// Per-function counter assigning IC site indices in bytecode order.
     ic_next: std::cell::Cell<usize>,
+    /// Process-stable runtime-measured layout constants for CLIF inline guards.
+    obj_layout: &'static helper_fns::JitObjectLayout,
     /// C3-W2a A: consumer pc -> { forwarded operand register R -> source slot S }.
     load_forward: HashMap<usize, HashMap<u32, u32>>,
     /// C3-W2a A: LoadReg pcs whose `slot_copy` FFI was elided.

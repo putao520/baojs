@@ -39,6 +39,201 @@ use crate::string::JsString;
 use crate::value::{BindingCell, BindingCellRef, Value};
 use crate::vm::Vm;
 
+/// @trace REQ-BAOJS-042 runtime-measured layout constants used by the CLIF JIT
+/// inline guards (D2a). Every field is measured once per process from a real
+/// object, so no `repr(Rust)` assumption is baked into compiled code.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct JitObjectLayout {
+    /// Byte offset from the `Value::Object` payload u64 to the `RefCell` data
+    /// (Rc::as_ptr points at the RcBox value itself).
+    pub rcbox_value_off: u64,
+    /// Byte offset from `&RefCell<JsObject>` to its borrow-flag word.
+    pub refcell_borrow_off: u64,
+    /// Byte offset from `&RefCell<JsObject>` to `JsObject` data (RefCell::as_ptr delta).
+    pub refcell_value_off: u64,
+    /// Byte offset of `JsObject.shape` within `JsObject`.
+    pub shape_field_off: u64,
+    /// Byte offset from the `Rc<Shape>` payload pointer to the `Shape` data.
+    pub shape_rcbox_value_off: u64,
+    /// Byte offset of `Shape.id` within `Shape`.
+    pub shape_id_off: u64,
+    /// Byte offset of `JsObject.slots` (the `Vec<Value>`) within `JsObject`.
+    pub slots_field_off: u64,
+    /// Byte offsets inside the `Vec<Value>` representation: data pointer,
+    /// length, capacity (measured, not assumed).
+    pub vec_ptr_off: u64,
+    pub vec_len_off: u64,
+    pub vec_cap_off: u64,
+    /// Stable address of the global shape epoch (`u32`, Relaxed).
+    pub epoch_addr: u64,
+    /// `size_of::<Value>()` (24).
+    pub value_size: u64,
+    /// `offset_of!(Value, tag)` (0).
+    pub tag_off: u64,
+    /// `offset_of!(Value, payload)` (8).
+    pub payload_off: u64,
+    /// Tag byte of `Value::Number`.
+    pub tag_number: u64,
+    /// Tag byte of `Value::Object`.
+    pub tag_object: u64,
+}
+
+static JIT_OBJECT_LAYOUT: std::sync::OnceLock<JitObjectLayout> = std::sync::OnceLock::new();
+
+/// Measure object-layout offsets once per process from a live object.
+fn measure_jit_object_layout() -> JitObjectLayout {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::object::{JsObject, PropertyKey};
+    use crate::shape::Shape;
+    use crate::value::layout;
+
+    let obj = JsObject::new_ordinary();
+    {
+        let mut b = obj.borrow_mut();
+        b.set(PropertyKey::from_str("__probe_a"), Value::Number(1.0))
+            .expect("probe set");
+        b.set(PropertyKey::from_str("__probe_b"), Value::Number(2.0))
+            .expect("probe set");
+        // Make capacity clearly larger than length so the Vec layout probe can
+        // tell the len and cap words apart.
+        b.slots.reserve(16);
+    }
+
+    // The raw u64 stored in a `Value::Object` payload is the `Rc` box pointer;
+    // `Rc::as_ptr` points at the contained `RefCell<JsObject>` value. Measure
+    // the difference so callers can add the offset to the payload.
+    let tmp_value = Value::Object(Rc::clone(&obj));
+    let payload_u64 = unsafe {
+        *(((&tmp_value as *const Value as *const u8).add(layout::PAYLOAD_OFFSET)) as *const u64)
+    } as usize;
+    let refcell_ptr = Rc::as_ptr(&obj) as usize;
+    let rcbox_value_off = (refcell_ptr as i64 - payload_u64 as i64) as u64;
+    assert!(
+        refcell_ptr >= payload_u64,
+        "RefCell pointer must sit at or above the Rc box base"
+    );
+
+    // JsObject address via RefCell::as_ptr.
+    let value_ptr = obj.as_ptr() as usize;
+    let refcell_value_off = (value_ptr as i64 - refcell_ptr as i64) as u64;
+
+    // Borrow flag: measure which word before the container data changes from
+    // zero (unborrowed) to non-zero while immutably borrowed.
+    let refcell_borrow_off = {
+        let header_words = (refcell_value_off as usize) / std::mem::size_of::<usize>();
+        let before: Vec<isize> = (0..header_words)
+            .map(|i| unsafe { *((refcell_ptr as *const isize).add(i)) })
+            .collect();
+        {
+            let _guard = obj.borrow();
+            let mut changed = Vec::new();
+            for (i, &old) in before.iter().enumerate() {
+                let now = unsafe { *((refcell_ptr as *const isize).add(i)) };
+                if now != old {
+                    assert_eq!(old, 0, "borrow flag starts at zero");
+                    assert_ne!(now, 0, "borrow flag becomes non-zero when borrowed");
+                    changed.push(i);
+                }
+            }
+            assert_eq!(changed.len(), 1, "exactly one borrow flag word changes");
+            changed[0] as u64 * std::mem::size_of::<usize>() as u64
+        }
+    };
+
+    let borrowed = obj.borrow();
+    let base = (&*borrowed as *const JsObject) as usize;
+
+    let shape_field_off = (&borrowed.shape as *const _ as usize - base) as u64;
+    let slots_field_off = (&borrowed.slots as *const Vec<Value> as usize - base) as u64;
+
+    // Vec<Value> layout: measure raw words (std may order ptr/cap/len; probe,
+    // never assume).
+    let slots_ptr = borrowed.slots.as_ptr() as usize;
+    let slots_len = borrowed.slots.len();
+    let slots_cap = borrowed.slots.capacity();
+    let vec_base = &borrowed.slots as *const Vec<Value> as usize;
+    let words: [usize; 3] = unsafe {
+        [
+            *(vec_base as *const usize),
+            *((vec_base as *const usize).add(1)),
+            *((vec_base as *const usize).add(2)),
+        ]
+    };
+    let (vec_ptr_off, vec_len_off, vec_cap_off) =
+        measure_vec_offsets(slots_ptr, slots_len, slots_cap, &words);
+
+    // Shape Rc payload -> Shape data offset: read the raw Rc box pointer out
+    // of the `JsObject.shape` field itself, compare with `Rc::as_ptr`.
+    let shape_field_base = &borrowed.shape as *const crate::shape::ShapeRef as usize;
+    let shape_rc_payload = unsafe { *(shape_field_base as *const usize) };
+    let shape_data_ptr = Rc::as_ptr(&borrowed.shape) as usize;
+    assert!(
+        shape_data_ptr >= shape_rc_payload,
+        "Shape pointer must sit at or above the Rc box base"
+    );
+    let shape_rcbox_value_off = (shape_data_ptr as i64 - shape_rc_payload as i64) as u64;
+    let shape_id_off = {
+        let s: &Shape = &borrowed.shape;
+        (&s.id as *const u32 as usize - shape_data_ptr) as u64
+    };
+    drop(borrowed);
+
+    JitObjectLayout {
+        rcbox_value_off,
+        refcell_borrow_off,
+        refcell_value_off,
+        shape_field_off,
+        shape_rcbox_value_off,
+        shape_id_off,
+        slots_field_off,
+        vec_ptr_off,
+        vec_len_off,
+        vec_cap_off,
+        epoch_addr: crate::shape::epoch_addr() as u64,
+        value_size: layout::VALUE_SIZE as u64,
+        tag_off: layout::TAG_OFFSET as u64,
+        payload_off: layout::PAYLOAD_OFFSET as u64,
+        tag_number: layout::TAG_NUMBER as u64,
+        tag_object: layout::TAG_OBJECT as u64,
+    }
+}
+
+/// Measure Vec<Value> raw-word offsets from a reference sample.
+fn measure_vec_offsets(ptr: usize, len: usize, cap: usize, words: &[usize; 3]) -> (u64, u64, u64) {
+    let mut ptr_off: Option<usize> = None;
+    let mut len_off: Option<usize> = None;
+    let mut cap_off: Option<usize> = None;
+    for (i, &w) in words.iter().enumerate() {
+        let off = i * std::mem::size_of::<usize>();
+        if w == ptr {
+            ptr_off = Some(off);
+        } else if w == len && len != cap {
+            len_off = Some(off);
+        } else if w == cap && cap != len {
+            cap_off = Some(off);
+        }
+    }
+    let ptr_off = ptr_off.expect("Vec data-pointer offset found");
+    let len_off = len_off.expect("Vec length offset found");
+    let cap_off = cap_off.expect("Vec capacity offset found");
+    (ptr_off as u64, len_off as u64, cap_off as u64)
+}
+
+/// Safe accessor for the measured layout.
+pub fn object_layout() -> &'static JitObjectLayout {
+    JIT_OBJECT_LAYOUT.get_or_init(measure_jit_object_layout)
+}
+
+/// Returns a process-stable pointer to the runtime-measured object layout
+/// used by CLIF inline guards (D2a).
+#[unsafe(no_mangle)]
+pub extern "C" fn jit_helper_object_layout() -> *const JitObjectLayout {
+    object_layout() as *const JitObjectLayout
+}
+
 /// Status codes returned by entry-check and property helpers.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

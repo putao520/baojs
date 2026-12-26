@@ -45,6 +45,12 @@ pub fn bump_shape_epoch() -> u32 {
     SHAPE_EPOCH.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
+/// @trace REQ-BAOJS-042 stable address of the monotonic shape epoch for the
+/// CLIF JIT inline guards (read as a `u32` by generated code).
+pub fn epoch_addr() -> *const u32 {
+    &SHAPE_EPOCH as *const AtomicU32 as *const u32
+}
+
 fn next_shape_id() -> u32 {
     NEXT_SHAPE_ID.with(|next| {
         let id = next.get();

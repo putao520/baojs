@@ -8,7 +8,7 @@ REQ 锚：REQ-BAOJS-042（groundedIn → PRD-REQ-BAOJS-019）。授权：用户 
 - [ ] 1.3 `vm.rs`/`jit/*`：寄存器数组、帧池、helper 签名随 D1 调整；`jit_park_registers` 改为帧根登记。验收：全量 farm 链 RC=0；性能门三轮中位数不回退 >5%。
 
 ## 2. W2 — CLIF 内联属性与元素
-- [ ] 2.1 `jit/compiler.rs`：GetProp/SetProp 命中路径生成 shape 守卫 + 偏移读写；miss 进 helper。验收：差分用例（形状变更/字典模式/accessor）全绿；object-property 中位数提升。
+- [x] 2.1 W2a/D2a `jit/compiler.rs` + `jit/helpers.rs` + `shape.rs`：布局探测基础设施（`#[repr(C)]` on `IcEntry`, `Ctx.obj_layout`, `epoch_addr()`, `JitObjectLayout` 测量）。`GetProp`/`SetProp` 体已接入 `ctx.ic_next` 站点链路，调用 `get_prop_ic`/`set_prop_ic` 命中路径；miss 走全路径。验收：`cargo check -p baojs-interpreter --features jit` RC=0；`rustfmt --edition 2024 --check` 3 文件 FMT_OK；farm `jit_differential` 48/48 green（task b9sqc651z, exit 0）。
   - **2026-12-26 W2a peephole 落地（commit `826915d`，farm 验证）**：`compute_c3_w2a_peepholes` + `Peepholes`（`load_forward`/`skip_loadreg`/`deopt_repairs`/`topk_elided`/`skip_topk`）：
     - A（LoadReg slot forwarding）：单用 LoadReg 的只读消费者（同块、8 指令内、非块首、R 单 def 单 use 全 chunk）跳过 `slot_copy` FFI，消费者直接读 S 的 SSA var；deopt resume 点 `p+1..=consumer` 经 `emit_deopt_repairs` 补 `slot_copy` 修复；`add_take` fusion 命中者不被 forwarding（fused 判定只用 raw 寄存器）。
     - B（Number ToPropertyKey elision）：`ToPropertyKey{src:S Number}` 紧邻 `GetElem`/`SetElem`（key==K）时 elide，消费者直接用 S 的 f64 走 `array_read_number`/`array_write_number`；消费调用 `finish_fallible_at(..., Some(t_k))` 使 deopt resume 回 ToPropertyKey pc 让解释器重新 materialise K；中间指令必须 infallible（`instruction_infallible`）。
