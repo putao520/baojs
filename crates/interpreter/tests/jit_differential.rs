@@ -898,3 +898,136 @@ fn stage_c2_string_add_take_mixed_operand_restores_and_deopts() {
     );
     assert_eq!(actual, number_key(41.0));
 }
+
+#[test]
+fn stage_c2_global_object_value_ic() {
+    let actual = assert_tiers_agree_native(
+        "var o = { x: 0 }; var i = 0; var acc = 0; while (i < 300) { o.x = o.x + i; acc = acc + o.x; i = i + 1; } acc;",
+        true,
+    );
+    assert_eq!(actual, number_key(4_499_950.0));
+    let actual = assert_tiers_agree_native(
+        "var o = { x: 0 }; var i = 0; var acc = 0; while (i < 300) { o.x = o.x + i; acc = acc + o.x; i = i + 1; } o.x;",
+        true,
+    );
+    assert_eq!(actual, number_key(44850.0));
+}
+
+#[test]
+fn stage_c2_global_object_shape_change_midloop() {
+    let actual = assert_tiers_agree_native(
+        "var o = { x: 0 }; var i = 0; while (i < 300) { o.x = o.x + i; if (i === 150) { o.y = 1; delete o.y; } i = i + 1; } o.x;",
+        true,
+    );
+    assert_eq!(actual, number_key(44850.0));
+    let absent = assert_tiers_agree_native(
+        "var o = { x: 0 }; var i = 0; while (i < 300) { if (i === 150) { o.y = 1; delete o.y; } o.x = o.x + i; i = i + 1; } typeof o.y;",
+        true,
+    );
+    assert_eq!(absent, key(&Value::String(JsString::from_str("undefined"))));
+}
+
+#[test]
+fn stage_c2_global_string_value_ic() {
+    let actual = assert_tiers_agree_native(
+        "var s = \"\"; var i = 0; while (i < 200) { s = s + \"ab\"; i = i + 1; } s.length;",
+        true,
+    );
+    assert_eq!(actual, number_key(400.0));
+    let content = assert_tiers_agree_native(
+        "var s = \"\"; var i = 0; while (i < 200) { s = s + \"ab\"; i = i + 1; } s;",
+        true,
+    );
+    let expected = "ab".repeat(200);
+    assert_eq!(content, key(&Value::String(JsString::from_str(&expected))));
+}
+
+#[test]
+fn stage_c2_global_function_callee_ic() {
+    let actual = assert_tiers_agree_native(
+        "function inc(v) { return v + 1; } function dec(v) { return v - 1; } var f = inc; var v = 0; var i = 0; while (i < 300) { if (i === 150) { f = dec; } v = f(v); i = i + 1; } v;",
+        true,
+    );
+    assert_eq!(actual, number_key(0.0));
+}
+
+#[test]
+fn stage_c2_global_rebind_kind_change() {
+    let actual = assert_tiers_agree_native(
+        "var g = 1;\nvar acc = 0;\nvar i = 0;\nwhile (i < 5) {\n  if (i === 1) { g = { v: 2 }; }\n  if (i === 2) { g = \"xy\"; }\n  if (i === 3) { g = [4, 5]; }\n  if (i === 4) { g = 7; }\n  var x = g;\n  if (i === 0) { acc = acc + x; }\n  else if (i === 1) { acc = acc + g.v; }\n  else if (i === 2) { acc = acc + g.length; }\n  else if (i === 3) { acc = acc + g[0] + g[1]; }\n  else { acc = acc + g; }\n  i = i + 1;\n}\nacc;",
+        true,
+    );
+    assert_eq!(actual, number_key(21.0));
+}
+
+#[test]
+fn stage_c2_prop_ic_writable_change() {
+    let actual = assert_tiers_agree_native(
+        "var o = { x: 1 }; var i = 0;\nwhile (i < 100) {\n  o.x = i;\n  if (i === 50) { Object.defineProperty(o, \"x\", { writable: false }); }\n  i = i + 1;\n}\no.x;",
+        true,
+    );
+    assert_eq!(actual, number_key(50.0));
+}
+
+#[test]
+fn stage_c2_prop_ic_unrelated_accessor() {
+    let actual = assert_tiers_agree_native(
+        "var calls = 0;\nvar o = { x: 0, get g() { calls = calls + 1; return 10; } };\nvar i = 0;\nwhile (i < 300) { o.x = o.x + i; i = i + 1; }\no.x;",
+        true,
+    );
+    assert_eq!(actual, number_key(44850.0));
+    // getter should not have been called (key not accessed)
+    let g_calls = assert_tiers_agree_native(
+        "var calls = 0;\nvar o = { x: 0, get g() { calls = calls + 1; return 10; } };\nvar i = 0;\nwhile (i < 300) { o.x = o.x + i; i = i + 1; }\no.g;\ncalls;",
+        true,
+    );
+    assert_eq!(g_calls, number_key(1.0));
+}
+
+#[test]
+fn stage_c2_elem_numeric_key_after_to_property_key() {
+    let actual = assert_tiers_agree_native(
+        "var a = []; var i = 0; while (i < 300) { a[i] = i * 2; i = i + 1; } delete a[10];\na[9];",
+        true,
+    );
+    assert_eq!(actual, number_key(18.0));
+    let oob = assert_tiers_agree_native(
+        "var a = []; var i = 0; while (i < 300) { a[i] = i * 2; i = i + 1; } delete a[10];\na[10];",
+        true,
+    );
+    assert_eq!(oob, key(&Value::Undefined));
+    let oob2 = assert_tiers_agree_native(
+        "var a = []; var i = 0; while (i < 300) { a[i] = i * 2; i = i + 1; } delete a[10];\na[1000];",
+        true,
+    );
+    assert_eq!(oob2, key(&Value::Undefined));
+    let len = assert_tiers_agree_native(
+        "var a = []; var i = 0; while (i < 300) { a[i] = i * 2; i = i + 1; } delete a[10];\na.length;",
+        true,
+    );
+    assert_eq!(len, number_key(300.0));
+    let a299 = assert_tiers_agree_native(
+        "var a = []; var i = 0; while (i < 300) { a[i] = i * 2; i = i + 1; } delete a[10];\na[299];",
+        true,
+    );
+    assert_eq!(a299, number_key(598.0));
+}
+
+#[test]
+fn stage_c2_string_add_alias() {
+    let f_result = assert_tiers_agree_native(
+        "function f(a) { a = a + \"x\"; return a; } var s = \"q\"; var t = s; s = s + \"ab\"; var u = s + t; f(\"hi\");",
+        true,
+    );
+    assert_eq!(f_result, key(&Value::String(JsString::from_str("hix"))));
+    let s_val = assert_tiers_agree_native(
+        "var s = \"q\"; var t = s; s = s + \"ab\"; var u = s + t; s;",
+        true,
+    );
+    assert_eq!(s_val, key(&Value::String(JsString::from_str("qab"))));
+    let u_val = assert_tiers_agree_native(
+        "var s = \"q\"; var t = s; s = s + \"ab\"; var u = s + t; u;",
+        true,
+    );
+    assert_eq!(u_val, key(&Value::String(JsString::from_str("qabq"))));
+}
