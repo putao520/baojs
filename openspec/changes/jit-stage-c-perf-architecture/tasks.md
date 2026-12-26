@@ -29,7 +29,7 @@
 
 - **Landed**: commit `528d6a2`（W-P2a shape-primary + W-P2b IC/fast-call + W-P3 array + W-P4 string）+ `3cd210b`（array 写路径单 RefMut 修复），pushed to master。
 - **验证**: `jit_differential` 35/35（本地 + farm，nightly-2026-07-20）；farm 全链 `BUILD_RC=0 JIT_TESTS_RC=0 ORACLE_TESTS_RC=0 BENCH_WRAPPED_RC=0 BENCH_WRAPPED_JIT_RC=0 ORACLE_WRAPPED_RC=0 ORACLE_WRAPPED_JIT_RC=0`；rustfmt --edition 2024 clean。
-- **6.2 gate 实测（--jit-threshold 0，2026-12-26 farm run）**: 16 行中 4 行 pass（arith-loop 20.0×/13.3×，bitwise-loop 14.7×/11.3×）；12 行 fail——boa 侧残留 6 条：compare-branch 6.89×、fib-recursion 2.78×、function-calls 3.05×、array-index 1.88×、string-concat 1.46×、object-property 1.35×；sm153 侧残留 6 条（全部 ≥0.6×，最低 object-property 0.84×）。
+- **6.2 gate 实测（--jit-threshold 0，2026-12-26 farm run）**: 11/16 通过（arith-loop 25.6×/20.7×，bitwise-loop 14.7×/20.9×，compare-branch 10.44×/6.79×；sm153 侧 8 条全部 ≥0.5×）；5 条 boa 线未达 10×：fib-recursion 3.81×、function-calls 4.02×、string-concat 4.28×、array-index 1.93×、object-property 1.48×。上文「8/16」为误计，按 farm ratio 文件逐行复核为 11/16。
 - **归因**: 剩余 6 条为 helper-call 架构下限（每属性/元素操作 1-3 次 FFI helper 调用 ~30-140ns）；达到 ≥10× 需 CLIF 级内联（IC 命中路径的 CLIF 直读/直写 + callee 内联），即 design.md Open Questions 第 1 条的 Tier-2 波，未在本 change 任务清单内（设计 §Risks 已预登记）。
 - **6.1 / 6.2 保持未勾选**（gate 未 16/16；不 re-baseline，与 stage-A/B 先例同口径）。
 
@@ -37,9 +37,9 @@
 
 - **Landed**: commit `3325f84`（global IC fast paths / array element f64 直传 / owned-take string append），pushed to master。
 - **验证**: `jit_differential` 36/36（本地 + farm）；farm 全链 `BUILD_RC=0 JIT_TESTS_RC=0 ORACLE_TESTS_RC=0 BENCH_WRAPPED_RC=0 BENCH_WRAPPED_JIT_RC=0 ORACLE_WRAPPED_RC=0 ORACLE_WRAPPED_JIT_RC=0`。
-- **6.2 gate 实测（--jit-threshold 0）**: 8/16 pass（arith-loop 25.6×/20.7×，bitwise-loop 14.7×/20.9×，compare-branch 10.44×/6.79×，string-concat sm153 1.53×，array-index sm153 1.01×，object-property sm153 0.93×，fib sm153 2.94×，function-calls sm153 1.87× 全部 ≥0.5× 达标）。
+- **6.2 gate 实测（--jit-threshold 0）**: 11/16 pass（arith-loop 25.6×/20.7×，bitwise-loop 14.7×/20.9×，compare-branch 10.44×/6.79×，string-concat sm153 1.53×，array-index sm153 1.01×，object-property sm153 0.93×，fib sm153 2.94×，function-calls sm153 1.87×；上文「8/16」为误计）。
 - **残留 5 条 boa 线**: fib-recursion 3.81×（缺 2.6×）、function-calls 4.02×（缺 2.5×）、string-concat 4.28×（缺 2.3×）、array-index 1.93×（缺 5.2×）、object-property 1.48×（缺 6.8×）。
-- **归因**: object-property/array-index 残留为 helper-call FFI 架构下限（每迭代 3-5 次 FFI ~30-60ns）；fib/function-calls 为 per-call fast-call 框架开销（~120ns/call，需要 call-site IC 直接调用 callee entry）；string-concat 为 rope concat 分配。
+- **归因（2026-12-26 字节码取证后更正）**: 下列「架构下限」判断不完整。这 5 条线的循环体每次迭代都有非 Number 全局变量的读写（`o`、`s`、`a`、`inc`/`fib`），而现有全局 IC 只缓存 Number，这些读写每次都走完整查找路径；另有属性 IC 命中前的多余哈希查找、`ToPropertyKey` 字符串键阻塞数组快路径、`jit_helper_binary` 未接入就地追加。这些属于 helper 层可处理项，由 change `jit-gate-helper-fast-paths` 承接；详见 `docs/bench-parity-jit-stage-c-2026-12-25.md`。
 - **6.1 / 6.2 保持未勾选**（gate 未 16/16，不 re-baseline）。
 
 ## Architect 升级登记 — 2026-12-26（剩余 5 条 boa 线的架构边界判定）
