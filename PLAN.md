@@ -622,3 +622,26 @@ farm 单路 V `run-v2` 全绿（`BUILD_RC=0 TREE_RC=0 BOA_HITS=0 TESTS_RC=0 T262
 **6.2 测量口径修复（commit `69519de`）**：旧 `--bench` 每 op 走 `execute_quiet`（compile + `Vm::with_host` 整 realm 安装 + run，实测空脚本 ~1.3 ms/op 固定成本），而进程外 oracle 用 `oracle_wrapper_script` 内循环并扣 startup 底——口径不对称。新增 `--bench-wrapped`（`baojs-bench-wrapped-v1`：compile 一次不入计时、`wrapper(0)` 启动底扣除、同 `warmup+iterations` 分母、输出可被 `--bench-oracle --baojs-bench` 直接消费）；`ORACLE_POLL_INTERVAL` 10ms→100µs（10ms 轮询把 oracle 读数量化到 10ms 台阶）。farm parity 跑（`bao/.claude/bench-6-2-parity/`、`parity-6-2-v1.log`）：全部 gate RC=0 + oracle_bench 新增 6 测全过；wrapped 口径下 baojs vs boa ratio 0.1005–0.4943、vs SM153 Baseline 0.0696–0.1485，16 条 ratio 仍全部 `gate_pass:false`（6.2 仍开；报告 `docs/bench-parity-report-2026-12-23.md`）。wrapped 相对 legacy 改善 1.15×–7.1×；差距在执行侧。
 
 **归因（farm 探针，2026-12-23）**：空脚本 execute 在 `--bench` 口径下 ~1.27ms（realm install 大头）；wrapped 内循环增量：loop-1000 空循环 ~4.5µs/iter，arith-loop 体 ~9.5µs/iter（~22 条指令），fib18 ~13.9ms/次，array-index ~3.0µs/iter，object-property ~0.72µs/iter，bitwise ~0.55µs/iter，function-call ~0.8µs/iter。目标需 10× boa（≈ 14µs/op arith、fib ≈ 0.7ms/次）与 0.5× SM153（≈ 0.27ms arith、fib ≈ 1.8ms/次）——只有 JIT（或等效降本 10–14× 的解释器改造）可达。
+
+## 十九、JIT stage C 结果与 helper 层后续（2026-12-26）
+
+**stage C 落地**（master `3325f84`，change `jit-stage-c-perf-architecture`）：整数 `%` 快路径、薄 fast-call、shape 模型与单调 epoch IC、数组元素薄 helper、字符串唯一所有权就地追加。
+
+**6.2 性能门实测**（farm，`--jit-threshold 0`，全链退出码均为 0；数据 `outbox/baojs-bench-ratio-wrapped-jit0.jsonl`，报告 `docs/bench-parity-jit-stage-c-2026-12-25.md`）：
+
+| workload | boa ratio | sm153 ratio | 结果 |
+|---|---:|---:|---|
+| arith-loop | 25.60× | 20.74× | 通过 |
+| bitwise-loop | 14.67× | 20.88× | 通过 |
+| compare-branch | 10.44× | 6.79× | 通过 |
+| string-concat | 4.28× | 1.53× | boa 线未达 10× |
+| function-calls | 4.02× | 1.87× | boa 线未达 10× |
+| fib-recursion | 3.81× | 2.94× | boa 线未达 10× |
+| array-index | 1.93× | 1.01× | boa 线未达 10× |
+| object-property | 1.48× | 0.93× | boa 线未达 10× |
+
+16 行中 11 行 `gate_pass:true`。门不 re-baseline，6.2 保持未勾选。
+
+**剩余 5 条 boa 线的成因**（字节码取证，2026-12-26）：这些脚本顶层的 `var` 是全局绑定，循环体每次迭代都读写对象、字符串、数组或函数类型的全局变量；现有全局 IC 只缓存 Number，这类读写每次都走完整查找路径。另有三处 helper 层缺口：属性 IC 在判断命中前先做哈希查找；`ToPropertyKey` 把数组索引变成字符串后，数组快路径不再命中；`jit_helper_binary` 的字符串 `+` 仍新建 rope 节点。这些不需要改动 Value 的内存布局。
+
+**后续**：change `jit-gate-helper-fast-paths`（proposal、spec delta `jit-global-value-cache`、design、tasks 已提交，commit `c633fa8`）承接上述缺口；实现与 farm 验证进行中，结果出来后更新本节。4.1b（Rc→GcHandle 全迁移）仍为用户裁决延后项。
