@@ -63,38 +63,34 @@ oracle 的 ns/op 也有波动（例如 arith-loop 的 boa 从 163,285.4 变为 1
 对照：compare-branch 为 21.1 ns/迭代，其中包含 2 次 `%` 的 helper 调用，循环控制全部由 CLIF 生成。
 这说明一次 helper 调用的往返成本远低于上表每迭代的总成本，时间主要花在 helper 内部的工作上。
 
-## 字节码取证（2026-12-26）
+## 字节码取证（2026-12-26，**2026-12-26 晚间更正**）
 
-用 `jit_differential` 的调试用例导出了 4 个 workload 的字节码，结果如下。这些脚本顶层的 `var`
-都是全局绑定，每次读写对应一条 `GetGlobal` / `SetGlobal`。
+**更正**：本节的取证最初用未包裹的源码（顶层脚本）导出字节码，结论有误。性能门实际执行的是
+`--bench-wrapped` 的包裹形态：`(function(){ for (var __i …) { <源码> } })()`
+（`crates/harness/src/main.rs:1478-1482` `oracle_wrapper_script`，实读确认）。在该形态下，
+用例源码里的顶层 `var`（`o`、`s`、`a`、`i` 等）都是**函数局部寄存器**，不是全局绑定；热循环里
+没有 `GetGlobal`/`SetGlobal`。因此「非 Number 全局绑定每次走完整查找路径」**不是**这五条线的
+瓶颈。这也解释了为什么 arith-loop（纯局部变量循环）能以 25.6× 原生执行，而
+`cfg.rs:293-297`（实读）中 `SetGlobal` 不在 Native 列表、落入 `_ => StepAction::Deopt`——
+性能门的热循环里没有 `SetGlobal`，两者一致。
 
-- **object-property**（循环体 pc 10–26）：`GetGlobal i`、比较、`GetGlobal o` ×2、`GetProp o.x`、
-  `GetGlobal i`、`Add`、`SetProp o.x`、`Move`、`GetGlobal i`、`Add`、`SetGlobal i`、`Move`、`Jump`。
-- **string-concat**（pc 8–22）：`GetGlobal i`、比较、`GetGlobal s`、`Const`、`Add`、`SetGlobal s`、
-  `Move`、`GetGlobal i`、`Add`、`SetGlobal i`、`Move`、`Jump`。
-- **array-index** 第一段循环（pc 10–27）：`GetGlobal i`、比较、`GetGlobal a`、`GetGlobal i`、
-  `ToPropertyKey`、`GetGlobal i`、`Mul`、`SetElem`、`Move`、`GetGlobal i`、`Add`、`SetGlobal i`、`Move`、`Jump`。
-  第二段循环（pc 33–50）每迭代读 `a` 两次，并含 `GetProp a.length` 与 `GetElem`。
-- **function-calls**（pc 14–28）：`GetGlobal i`、比较、`GetGlobal inc`、`GetGlobal v`、`Call`、
-  `SetGlobal v`、`Move`、`GetGlobal i`、`Add`、`SetGlobal i`、`Move`、`Jump`。
+以下是对未包裹源码导出的字节码的原始观察，仅供真实代码中全局访问行为参考（与性能门无关）：
+顶层脚本形态下 `o`/`s`/`a` 等为全局绑定，循环体含 `GetGlobal`/`SetGlobal`；现有全局 IC 只缓存
+Number（`GetGlobal` 降级链：`get_global_number` → `get_global` 全路径）；属性 IC 命中前先做
+`PropertyKey::from_string` 与 shape 索引哈希查找；`SetElem` 的数字键快路径要求 key 寄存器静态为
+Number，而 `ToPropertyKey` 先把索引物化成字符串键；`jit_helper_binary` 的字符串 `Add` 调
+`concat` 新建 rope 节点（`helpers.rs:2210`），而 `append_owned` 只在 `jit_helper_add` 的
+`dst == lhs_slot` 分支生效。
 
-对应到代码（`crates/interpreter/src/jit/`）：
+**更正后的瓶颈候选（待包裹形态字节码与 perf 取证确认，当前为假设）**：
+1. `jit_helper_get_prop_ic` / `jit_helper_set_prop_ic` 命中路径的开销：命中判断前的哈希查找、
+   两次 `slot_clone`+`object.clone()`（各一次 Rc clone/drop）、两次 `RefCell` borrow。
+2. `jit_helper_binary` / `jit_helper_add` 的字符串 `Add` 路径是否走到 `append_owned`（取决于
+   包裹形态下 `dst` 是否等于 `lhs` 寄存器），否则每次新建 rope 节点。
+3. fast-call 框架的 per-call 开销（fib/function-calls），待 farm perf 分项。
 
-1. 全局绑定的 IC 目前只缓存 Number 值（`compiler.rs` 的 `GetGlobal` 降级先调 `get_global_number`，
-   失败后直接走 `get_global` 全路径）。对象、字符串、数组、函数类型的全局变量每次读写都走全路径。
-   上面的 5 条线在每次迭代中都有 1–3 次这类读写。
-2. `jit_helper_get_prop_ic` 与 `jit_helper_set_prop_ic` 在判断缓存是否命中之前，先做了
-   `PropertyKey::from_string` 和 shape 索引的哈希查找；命中时这些工作是多余的。
-3. `SetElem` 的数字键快路径要求 key 寄存器静态为 Number。array-index 的字节码先执行 `ToPropertyKey`
-   把索引变成字符串，所以快路径不命中，回落到解析字符串键的全路径。
-4. `jit_helper_binary` 的字符串 `Add` 调用 `a.concat(b)`，每次新建 rope 节点。stage C 加的
-   `append_owned` 只在 `jit_helper_add` 的 `dst == lhs_slot` 分支生效，而 `jit_helper_binary` 没有接入。
-5. fib-recursion 与 function-calls 的每次调用成本在 150 ns 以上，其中框架部分（寄存器数组出池入池、
-   入口检查、写回）与被调函数自身各占多少，还没有分项数据。
-
-第 1–4 项是 helper 层可以处理的缺口，不需要改动 Value 的内存布局。第 5 项需要先在 farm 上做分项计时。
-这些缺口的处理已立项为 change `jit-gate-helper-fast-paths`。处理后的实测结果决定剩余差距，
-在此之前，这 5 条线不再登记为「架构边界残留」。
+第 1 项是 helper 层可处理项，已由 change `jit-gate-helper-fast-paths` 承接；第 2、3 项待取证。
+在包裹形态取证完成前，这 5 条线不登记为「架构边界残留」。
 
 ## Verification chain（正确性）
 

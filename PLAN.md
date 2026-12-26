@@ -642,6 +642,6 @@ farm 单路 V `run-v2` 全绿（`BUILD_RC=0 TREE_RC=0 BOA_HITS=0 TESTS_RC=0 T262
 
 16 行中 11 行 `gate_pass:true`。门不 re-baseline，6.2 保持未勾选。
 
-**剩余 5 条 boa 线的成因**（字节码取证，2026-12-26）：这些脚本顶层的 `var` 是全局绑定，循环体每次迭代都读写对象、字符串、数组或函数类型的全局变量；现有全局 IC 只缓存 Number，这类读写每次都走完整查找路径。另有三处 helper 层缺口：属性 IC 在判断命中前先做哈希查找；`ToPropertyKey` 把数组索引变成字符串后，数组快路径不再命中；`jit_helper_binary` 的字符串 `+` 仍新建 rope 节点。这些不需要改动 Value 的内存布局。
+**剩余 5 条 boa 线的成因**（字节码取证，2026-12-26，**晚间更正**）：上一版归因为「非 Number 全局绑定每次走完整查找路径」**有误**——性能门实际包裹形态是 `(function(){ for (var __i …) { <源码> } })()`（`crates/harness/src/main.rs:1478-1482` `oracle_wrapper_script` 实读确认），用例源码里的 `var` 是**局部寄存器**，热循环没有 `GetGlobal`/`SetGlobal`（这也与 `cfg.rs:293-297` 中 `SetGlobal` 为 Deopt 而 arith-loop 仍以 25.6× 原生执行的事实一致）。当前成立的候选瓶颈（包裹形态取证仍待做）：属性 IC 命中路径开销（命中判断前哈希查找、双份 Rc clone/RefCell borrow）、字符串 `Add` 路径是否走到 `append_owned`、fast-call 框架 per-call 开销（待 perf 分项）。
 
 **后续**：change `jit-gate-helper-fast-paths`（proposal、spec delta `jit-global-value-cache`、design、tasks 已提交，commit `c633fa8`）承接上述缺口；实现与 farm 验证进行中，结果出来后更新本节。4.1b（Rc→GcHandle 全迁移）仍为用户裁决延后项。
