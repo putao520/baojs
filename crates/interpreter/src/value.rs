@@ -12,6 +12,11 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+// @trace REQ-BAOJS-042 the fixed C-ABI layout of `Value` (tag/payload offsets
+// and discriminant values) lives in `value::layout` so the CLIF JIT can read
+// and write `Value` slots by constant offsets instead of calling helpers.
+pub mod layout;
+
 use baojs_bytecode::Program;
 use num_bigint::{BigInt, Sign};
 
@@ -618,7 +623,14 @@ impl std::fmt::Debug for JsSymbol {
     }
 }
 
+/// @trace REQ-BAOJS-042 fixed-layout value: every variant occupies the same
+/// C-compatible union of a tag (u8 discriminant, variant declaration order) and
+/// a payload. `#[repr(C, u8)]` makes the layout depend only on the enum source
+/// declaration order, so the CLIF JIT can address `Value` slots by constant tag
+/// and payload offsets. The discriminant order must never be reordered or
+/// resized — doing so changes every layout constant.
 #[derive(Clone)]
+#[repr(C, u8)]
 pub enum Value {
     Undefined,
     Null,
