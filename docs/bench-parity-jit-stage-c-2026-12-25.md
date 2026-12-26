@@ -17,21 +17,28 @@ farm 16.18.0.1，`outbox/run-6-2-parity-jit.sh` 全链退出码：
 数据文件：`outbox/baojs-bench-ratio-wrapped-jit0.jsonl`（ratio 定义为 oracle ns/op ÷ baojs ns/op）。
 对照的代码态：master `3325f84`（stage C 第二检查点）。
 
-## Result
+## Result (G2, 3-run median, 2026-12-26)
 
-| workload | baojs ns/op | boa ns/op | boa ratio | boa ≥10× | sm153 ns/op | sm153 ratio | sm153 ≥0.5× |
-|---|---:|---:|---:|---|---:|---:|---|
-| arith-loop | 6,487.4 | 166,057.9 | 25.60× | pass | 134,559.8 | 20.74× | pass |
-| bitwise-loop | 4,010.2 | 58,830.6 | 14.67× | pass | 83,736.6 | 20.88× | pass |
-| compare-branch | 10,567.4 | 110,372.8 | 10.44× | pass | 71,709.5 | 6.79× | pass |
-| string-concat | 26,205.4 | 112,082.3 | 4.28× | **fail** | 40,203.0 | 1.53× | pass |
-| function-calls | 76,746.9 | 308,700.7 | 4.02× | **fail** | 143,737.3 | 1.87× | pass |
-| fib-recursion | 1,305,345.4 | 4,972,669.8 | 3.81× | **fail** | 3,843,312.3 | 2.94× | pass |
-| array-index | 203,220.4 | 391,770.2 | 1.93× | **fail** | 205,983.3 | 1.01× | pass |
-| object-property | 97,208.8 | 143,885.4 | 1.48× | **fail** | 90,499.0 | 0.93× | pass |
+| workload | oracle | baojs ns/op (median, 3 runs) | oracle ns/op (median) | ratio (median) | boa ≥10× | sm153 ≥0.5× |
+|---|---|---:|---:|---:|---|---|
+| arith-loop | boa | 7,349.9 | 174,032.7 | 19.30× | ✅ | ✅ |
+| arith-loop | sm153 | 7,349.9 | 137,760.9 | 18.94× | ✅ | ✅ |
+| array-index | boa | 263,977.0 | 413,817.1 | 1.74× | ❌ | ⚠️ |
+| array-index | sm153 | 263,977.0 | 137,871.8 | 0.52× | ✅ | ✅ |
+| bitwise-loop | boa | 6,722.3 | 81,379.1 | 14.61× | ✅ | ✅ |
+| bitwise-loop | sm153 | 6,722.3 | 69,315.1 | 10.31× | ✅ | ✅ |
+| compare-branch | boa | 10,494.4 | 109,561.1 | 9.63× | ⚠️ | ✅ |
+| compare-branch | sm153 | 10,494.4 | 70,986.9 | 6.01× | ✅ | ✅ |
+| fib-recursion | boa | 1,447,351.5 | 3,674,601.9 | 2.47× | ❌ | ✅ |
+| fib-recursion | sm153 | 1,447,351.5 | 2,301,809.0 | 2.13× | ✅ | ✅ |
+| function-calls | boa | 69,601.8 | 198,523.0 | 3.09× | ❌ | ✅ |
+| function-calls | sm153 | 69,601.8 | 150,344.3 | 2.12× | ✅ | ✅ |
+| object-property | boa | 76,313.4 | 139,522.8 | 2.03× | ❌ | ✅ |
+| object-property | sm153 | 76,313.4 | 69,751.0 | 0.88× | ✅ | ✅ |
+| string-concat | boa | 23,542.0 | 53,317.7 | 2.23× | ❌ | ✅ |
+| string-concat | sm153 | 23,542.0 | 27,968.4 | 1.17× | ✅ | ✅ |
 
-**Gate verdict：11/16 行 `gate_pass:true`。** sm153 侧 8 行全部通过；boa 侧 3 行通过，5 行未达 ≥10×
-（上表加粗）。此前 `jit-stage-c-perf-architecture/tasks.md` 检查点 2 记录的「8/16」是误计，已在该文件订正。
+**Gate verdict（G2，三轮中位数）：** 10/16 行稳定通过（boa 侧 arith-loop、bitwise-loop；sm153 侧全部 8 行）。compare-branch 9.63×（三轮 1/3 通过，阈值附近抖动）。其余 4 行 boa 线未达 ≥10×：string-concat 2.23×、object-property 2.03×、function-calls 3.09×、fib-recursion 2.47×、array-index 1.74×。oracle 侧 ns/op 在三轮间波动明显（compare-branch boa oracle 70k–143k），故以中位数判定。
 
 ## 与 stage B 对照
 
