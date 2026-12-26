@@ -137,9 +137,12 @@ pub unsafe extern "C" fn jit_helper_set_property(
     }
 }
 
-/// Fast named-property read with inline cache (`GetProp` IC). On an IC hit
-/// (epoch + shape_id match) the value is read from `slots[offset]` directly;
-/// otherwise the ordinary `[[Get]]` runs and the IC cell is relearned.
+/// Fast named-property read with inline cache (`GetProp` IC). Fast-first: the
+/// cached `(epoch, shape_id, offset)` entry is validated before the name
+/// constant is read and before any `PropertyKey` is built — a hit reads
+/// `slots[offset]` directly (no key construction, no shape hash lookup, one
+/// `RefCell` borrow, one slot `Value` clone). A miss runs the ordinary
+/// `[[Get]]` walk and relearns the shaped own-data entry.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jit_helper_get_prop_ic(
     vm: *mut std::ffi::c_void,
@@ -153,6 +156,35 @@ pub unsafe extern "C" fn jit_helper_get_prop_ic(
     if vm.is_null() || registers.is_null() || constants.is_null() || ic.is_null() {
         return HelperStatus::Deopt as i32;
     }
+    // Fast-first hit path: validate the cached layout before touching the
+    // name constant or building a `PropertyKey`.
+    let cached = unsafe { (*ic).get() };
+    if cached.shape_id != 0 && cached.offset != u32::MAX && cached.epoch == crate::shape::epoch() {
+        let hit_value = {
+            // SAFETY: `registers` points to the caller's register array and
+            // `object_slot` is an in-bounds slot per the ABI contract.
+            let Value::Object(object) = (unsafe { &*registers.add(object_slot) }) else {
+                return HelperStatus::Deopt as i32;
+            };
+            let borrowed = object.borrow();
+            if borrowed.shape.id == cached.shape_id
+                && borrowed.collection.is_none()
+                && borrowed.accessors.is_empty()
+            {
+                // Boundary checked: an out-of-range offset is a miss (never a
+                // panic) so the slow path relearns.
+                borrowed.slots.get(cached.offset as usize).cloned()
+            } else {
+                None
+            }
+        };
+        if let Some(value) = hit_value {
+            // SAFETY: `dst` is an in-bounds register slot per the ABI contract.
+            unsafe { slot_write(registers, dst, value) };
+            return HelperStatus::Ok as i32;
+        }
+    }
+    // Miss path: ordinary `[[Get]]` walk, then learn the shaped own-data entry.
     let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
         return HelperStatus::Deopt as i32;
     };
@@ -162,61 +194,26 @@ pub unsafe extern "C" fn jit_helper_get_prop_ic(
         Value::Object(object) => object.clone(),
         _ => return HelperStatus::Deopt as i32,
     };
-    let borrowed = object.borrow();
-    if borrowed.shape.is_dictionary() {
-        drop(borrowed);
-        return match fast_get_property(&obj_val, &key) {
-            Some(value) => {
-                unsafe { slot_write(registers, dst, value) };
-                HelperStatus::Ok as i32
-            }
-            None => HelperStatus::Deopt as i32,
-        };
-    }
-    let shape_id = borrowed.shape.id;
-    let offset = borrowed.shape.index.get(&key).copied().unwrap_or(u32::MAX);
-    let current_epoch = crate::shape::epoch();
-    drop(borrowed);
-    let ic_cell = unsafe { &*ic };
-    let cached = ic_cell.get();
-    let hit = cached.epoch == current_epoch
-        && cached.shape_id == shape_id
-        && cached.shape_id != 0
-        && offset != u32::MAX;
-    if hit {
-        let obj_val = unsafe { slot_clone(registers as *const Value, object_slot) };
-        let object = match &obj_val {
-            Value::Object(object) => object.clone(),
-            _ => return HelperStatus::Deopt as i32,
-        };
-        let borrowed = object.borrow();
-        let value = borrowed.slots.get(offset as usize).cloned();
-        drop(borrowed);
-        return match value {
-            Some(value) => {
-                unsafe { slot_write(registers, dst, value) };
-                HelperStatus::Ok as i32
-            }
-            None => HelperStatus::Deopt as i32,
-        };
-    }
     match fast_get_property(&obj_val, &key) {
         Some(value) => {
-            let obj_val = unsafe { slot_clone(registers as *const Value, object_slot) };
-            let object = match &obj_val {
-                Value::Object(object) => object.clone(),
-                _ => return HelperStatus::Deopt as i32,
-            };
-            let borrowed = object.borrow();
-            let offset = borrowed.shape.index.get(&key).copied().unwrap_or(u32::MAX);
-            let new_shape_id = borrowed.shape.id;
-            let new_epoch = crate::shape::epoch();
-            drop(borrowed);
-            ic_cell.set(crate::jit::compiler::IcEntry {
-                epoch: new_epoch,
-                shape_id: new_shape_id,
-                offset,
-            });
+            {
+                let borrowed = object.borrow();
+                if !borrowed.shape.is_dictionary()
+                    && let Some(&offset) = borrowed.shape.index.get(&key)
+                {
+                    let shape_id = borrowed.shape.id;
+                    drop(borrowed);
+                    // SAFETY: `ic` points to this call site's valid IC cell.
+                    unsafe {
+                        (*ic).set(crate::jit::compiler::IcEntry {
+                            epoch: crate::shape::epoch(),
+                            shape_id,
+                            offset,
+                        });
+                    }
+                }
+            }
+            // SAFETY: `dst` is an in-bounds register slot per the ABI contract.
             unsafe { slot_write(registers, dst, value) };
             HelperStatus::Ok as i32
         }
@@ -224,9 +221,13 @@ pub unsafe extern "C" fn jit_helper_get_prop_ic(
     }
 }
 
-/// Fast named-property write with inline cache (`SetProp` IC). On an IC hit
-/// writes `slots[offset]` directly; on miss runs ordinary `[[Set]]` and
-/// relearns.
+/// Fast named-property write with inline cache (`SetProp` IC). Fast-first: the
+/// cached `(epoch, shape_id, offset)` entry is validated before the name
+/// constant is read and before any `PropertyKey` is built — a hit on an
+/// extensible shaped object whose own slot is writable writes `slots[offset]`
+/// directly after the `gc::note_edge` barrier. A miss (including dictionary,
+/// accessor, non-extensible or non-writable shapes and out-of-range offsets)
+/// runs the ordinary `[[Set]]` path and relearns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jit_helper_set_prop_ic(
     vm: *mut std::ffi::c_void,
@@ -240,6 +241,42 @@ pub unsafe extern "C" fn jit_helper_set_prop_ic(
     if vm.is_null() || registers.is_null() || constants.is_null() || ic.is_null() {
         return HelperStatus::Deopt as i32;
     }
+    // Fast-first hit path: validate the cached layout before touching the
+    // name constant or building a `PropertyKey`.
+    let cached = unsafe { (*ic).get() };
+    if cached.shape_id != 0 && cached.offset != u32::MAX && cached.epoch == crate::shape::epoch() {
+        // SAFETY: `registers` points to the caller's register array and
+        // `object_slot` is an in-bounds slot per the ABI contract.
+        if let Value::Object(object) = unsafe { &*registers.add(object_slot) } {
+            let offset = cached.offset as usize;
+            let stable = {
+                let borrowed = object.borrow();
+                borrowed.shape.id == cached.shape_id
+                    && borrowed.collection.is_none()
+                    && borrowed.extensible
+                    && borrowed.accessors.is_empty()
+                    && offset < borrowed.slots.len()
+                    && borrowed.shape.keys.get(offset).is_some_and(|key| {
+                        borrowed
+                            .attributes
+                            .get(key)
+                            .is_none_or(|attributes| attributes.writable)
+                    })
+            };
+            if stable {
+                let value = unsafe { slot_clone(registers, src_slot) };
+                let mut borrowed = object.borrow_mut();
+                if let Some(slot) = borrowed.slots.get_mut(offset) {
+                    // SAFETY: the register at `object_slot` is the container
+                    // `Value` for the write barrier.
+                    gc::note_edge(unsafe { &*registers.add(object_slot) }, &value);
+                    *slot = value;
+                    return HelperStatus::Ok as i32;
+                }
+            }
+        }
+    }
+    // Miss / unstable shape: ordinary `[[Set]]` path, then learn.
     let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
         return HelperStatus::Deopt as i32;
     };
@@ -249,47 +286,27 @@ pub unsafe extern "C" fn jit_helper_set_prop_ic(
         Value::Object(object) => object.clone(),
         _ => return HelperStatus::Deopt as i32,
     };
-    let borrowed = object.borrow();
-    if borrowed.shape.is_dictionary()
-        || !borrowed.extensible
-        || borrowed.accessors.contains_key(&key)
-        || borrowed
-            .attributes
-            .get(&key)
-            .is_some_and(|attributes| !attributes.writable)
     {
-        drop(borrowed);
-        if !prototype_chain_allows_write(&object, &key) {
-            return HelperStatus::Deopt as i32;
+        let borrowed = object.borrow();
+        if borrowed.shape.is_dictionary()
+            || !borrowed.extensible
+            || borrowed.accessors.contains_key(&key)
+            || borrowed
+                .attributes
+                .get(&key)
+                .is_some_and(|attributes| !attributes.writable)
+        {
+            drop(borrowed);
+            if !prototype_chain_allows_write(&object, &key) {
+                return HelperStatus::Deopt as i32;
+            }
+            let value = unsafe { slot_clone(registers, src_slot) };
+            gc::note_edge(&obj_val, &value);
+            return match object.borrow_mut().set(key, value) {
+                Ok(()) => HelperStatus::Ok as i32,
+                Err(_) => HelperStatus::Deopt as i32,
+            };
         }
-        let value = unsafe { slot_clone(registers, src_slot) };
-        return match object.borrow_mut().set(key, value) {
-            Ok(()) => HelperStatus::Ok as i32,
-            Err(_) => HelperStatus::Deopt as i32,
-        };
-    }
-    let shape_id = borrowed.shape.id;
-    let current_epoch = crate::shape::epoch();
-    drop(borrowed);
-    let ic_cell = unsafe { &*ic };
-    let cached = ic_cell.get();
-    let hit = cached.epoch == current_epoch && cached.shape_id == shape_id && cached.shape_id != 0;
-    if hit {
-        let obj_val = unsafe { slot_clone(registers, object_slot) };
-        let object = match &obj_val {
-            Value::Object(object) => object.clone(),
-            _ => return HelperStatus::Deopt as i32,
-        };
-        let value = unsafe { slot_clone(registers, src_slot) };
-        gc::note_edge(&obj_val, &value);
-        let mut borrowed = object.borrow_mut();
-        let offset = cached.offset as usize;
-        if offset >= borrowed.slots.len() {
-            return HelperStatus::Deopt as i32;
-        }
-        borrowed.slots[offset] = value;
-        drop(borrowed);
-        return HelperStatus::Ok as i32;
     }
     if !prototype_chain_allows_write(&object, &key) {
         return HelperStatus::Deopt as i32;
@@ -301,21 +318,29 @@ pub unsafe extern "C" fn jit_helper_set_prop_ic(
     let set_result = object.borrow_mut().set(key.clone(), value);
     match set_result {
         Ok(()) => {
-            let obj_val = unsafe { slot_clone(registers, object_slot) };
-            let object2 = match &obj_val {
-                Value::Object(object) => object.clone(),
-                _ => return HelperStatus::Ok as i32,
+            let learned = {
+                let borrowed = object.borrow();
+                if !borrowed.shape.is_dictionary() {
+                    borrowed
+                        .shape
+                        .index
+                        .get(&key)
+                        .copied()
+                        .map(|offset| (borrowed.shape.id, offset))
+                } else {
+                    None
+                }
             };
-            let borrowed = object2.borrow();
-            let offset = borrowed.shape.index.get(&key).copied().unwrap_or(u32::MAX);
-            let new_shape_id = borrowed.shape.id;
-            let new_epoch = crate::shape::epoch();
-            drop(borrowed);
-            ic_cell.set(crate::jit::compiler::IcEntry {
-                epoch: new_epoch,
-                shape_id: new_shape_id,
-                offset,
-            });
+            if let Some((shape_id, offset)) = learned {
+                // SAFETY: `ic` points to this call site's valid IC cell.
+                unsafe {
+                    (*ic).set(crate::jit::compiler::IcEntry {
+                        epoch: crate::shape::epoch(),
+                        shape_id,
+                        offset,
+                    });
+                }
+            }
             HelperStatus::Ok as i32
         }
         Err(_) => HelperStatus::Deopt as i32,
@@ -536,6 +561,169 @@ pub unsafe extern "C" fn jit_helper_set_global_number(
         return HelperStatus::Deopt as i32;
     }
     // Learn only when the write landed as a shaped data slot.
+    let borrowed = global.borrow();
+    if !borrowed.shape.is_dictionary()
+        && let Some(&offset) = borrowed.shape.index.get(&key)
+    {
+        unsafe {
+            (*ic).set(crate::jit::compiler::IcEntry {
+                epoch: crate::shape::epoch(),
+                shape_id: borrowed.shape.id,
+                offset,
+            });
+        }
+    }
+    HelperStatus::Ok as i32
+}
+
+/// Value-kind global read (`GetGlobal` IC tier 2): on IC hit writes the slot's
+/// owned `Value` into `registers[dst]` and returns `0`; on miss falls back to the
+/// full `get_global` lookup (`vm.jit_lookup_global`, identical to
+/// [`jit_helper_get_global`]), learns the shaped own-data slot when present, and
+/// writes `dst` with the binding value. Returns `0` on success, `-1` when the
+/// binding is absent (the caller deopts so the interpreter raises the
+/// ReferenceError). Internal callee markers never land on the global object and
+/// remain handled by the full path without learning.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_global`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_get_global_value(
+    vm: *mut std::ffi::c_void,
+    registers: *mut Value,
+    dst: usize,
+    constants: *const Value,
+    name_idx: usize,
+    ic: *const std::cell::Cell<crate::jit::compiler::IcEntry>,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() || ic.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let cached = unsafe { (*ic).get() };
+    if cached.shape_id != 0 && cached.offset != u32::MAX && cached.epoch == crate::shape::epoch() {
+        let vm = unsafe { &mut *(vm as *mut Vm) };
+        let global = vm.jit_global_object().borrow();
+        if global.shape.id == cached.shape_id {
+            if let Some(value) = global.slots.get(cached.offset as usize).cloned() {
+                drop(global);
+                unsafe { slot_write(registers, dst, value) };
+                return HelperStatus::Ok as i32;
+            }
+        }
+        drop(global);
+    }
+    // Miss: full `get_global` lookup, then learn the shaped own-data slot.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let key = PropertyKey::from_string(&name);
+    let Some(value) = vm.jit_lookup_global(&name) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let learned = {
+        let global = vm.jit_global_object().borrow();
+        if !global.shape.is_dictionary()
+            && let Some(&offset) = global.shape.index.get(&key)
+        {
+            Some((global.shape.id, offset))
+        } else {
+            None
+        }
+    };
+    if let Some((shape_id, offset)) = learned {
+        unsafe {
+            (*ic).set(crate::jit::compiler::IcEntry {
+                epoch: crate::shape::epoch(),
+                shape_id,
+                offset,
+            });
+        }
+    }
+    unsafe { slot_write(registers, dst, value) };
+    HelperStatus::Ok as i32
+}
+
+/// Value-kind global write (`SetGlobal` IC tier 2): on IC hit writes the
+/// `Value` into `slots[offset]` after the `gc::note_edge` barrier and returns
+/// `0`; on miss falls back to the full-path global assignment (same semantics
+/// as [`jit_helper_set_global`]) and learns the shaped own-data slot. Missing
+/// bindings deopt so the interpreter applies the strict ReferenceError /
+/// sloppy-create rules.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_global`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_set_global_value(
+    vm: *mut std::ffi::c_void,
+    registers: *const Value,
+    constants: *const Value,
+    name_idx: usize,
+    ic: *const std::cell::Cell<crate::jit::compiler::IcEntry>,
+    src_slot: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() || ic.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let cached = unsafe { (*ic).get() };
+    if cached.shape_id != 0 && cached.offset != u32::MAX && cached.epoch == crate::shape::epoch() {
+        let vm = unsafe { &mut *(vm as *mut Vm) };
+        let global_ref = vm.jit_global_object();
+        let container = Value::Object(global_ref.clone());
+        let mut global = global_ref.borrow_mut();
+        if global.shape.id == cached.shape_id {
+            if let Some(slot) = global.slots.get_mut(cached.offset as usize) {
+                let value = unsafe { slot_clone(registers, src_slot) };
+                gc::note_edge(&container, &value);
+                *slot = value;
+                return HelperStatus::Ok as i32;
+            }
+        }
+        drop(global);
+    }
+    // Miss: full-path global assignment with IC learning.
+    unsafe { jit_helper_set_global(vm, registers, constants, name_idx, ic, src_slot) }
+}
+
+/// Full-path global write (`SetGlobal`): resolves the name constant, stores the
+/// value on the realm global object through the ordinary object-set path, and
+/// relearns the shaped data slot IC on a stable write. Missing bindings deopt
+/// (`-1`) so the interpreter performs the strict-mode ReferenceError path.
+///
+/// # Safety
+///
+/// Same as [`jit_helper_get_global`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_set_global(
+    vm: *mut std::ffi::c_void,
+    registers: *const Value,
+    constants: *const Value,
+    name_idx: usize,
+    ic: *const std::cell::Cell<crate::jit::compiler::IcEntry>,
+    src_slot: usize,
+) -> i32 {
+    if vm.is_null() || registers.is_null() || constants.is_null() || ic.is_null() {
+        return HelperStatus::Deopt as i32;
+    }
+    let Some(name) = (unsafe { constant_name(constants, name_idx) }) else {
+        return HelperStatus::Deopt as i32;
+    };
+    let key = PropertyKey::from_string(&name);
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let value = unsafe { slot_clone(registers, src_slot) };
+    let global = vm.jit_global_object().clone();
+    // Missing binding: deopt so the interpreter raises the strict ReferenceError.
+    // (Non-strict create-global-var would need strictness, not exposed to JIT.)
+    if global.borrow().get(&key).is_none() && vm.jit_lookup_global(&name).is_none() {
+        return HelperStatus::Deopt as i32;
+    }
+    // GC barrier before mutation (global object is the container).
+    gc::note_edge(&Value::Object(vm.jit_global_object().clone()), &value);
+    if global.borrow_mut().set(key.clone(), value).is_err() {
+        return HelperStatus::Deopt as i32;
+    }
     let borrowed = global.borrow();
     if !borrowed.shape.is_dictionary()
         && let Some(&offset) = borrowed.shape.index.get(&key)

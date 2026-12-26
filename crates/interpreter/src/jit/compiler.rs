@@ -374,6 +374,19 @@ static HELPERS: &[(&str, &[PType], &[PType])] = &[
         &[PPtr, PPtr, PPtr, PPtr, PF64],
         &[PI32],
     ),
+    // @trace REQ-BAOJS-042 D1 value IC: read/write global non-number bindings
+    // via same per-site IcEntry slot (epoch+shape_id+offset). Miss deopts to
+    // full path get_global/set_global.
+    (
+        "get_global_value",
+        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
+        &[PI32],
+    ),
+    (
+        "set_global_value",
+        &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr],
+        &[PI32],
+    ),
     ("call", &[PPtr, PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
     (
         "call_method",
@@ -454,6 +467,8 @@ fn helper_address(name: &str) -> *const u8 {
         "array_write_number" => helper_fns::jit_helper_array_write_number as *const () as *const u8,
         "get_global_number" => helper_fns::jit_helper_get_global_number as *const () as *const u8,
         "set_global_number" => helper_fns::jit_helper_set_global_number as *const () as *const u8,
+        "get_global_value" => helper_fns::jit_helper_get_global_value as *const () as *const u8,
+        "set_global_value" => helper_fns::jit_helper_set_global_value as *const () as *const u8,
         "binary" => helper_fns::jit_helper_binary as *const () as *const u8,
         "unary" => helper_fns::jit_helper_unary as *const () as *const u8,
         "call" => helper_fns::jit_helper_call as *const () as *const u8,
@@ -585,6 +600,7 @@ impl JitCompiler {
                 matches!(
                     instruction,
                     Instruction::GetGlobal { .. }
+                        | Instruction::SetGlobal { .. }
                         | Instruction::GetProp { .. }
                         | Instruction::SetProp { .. }
                 )
@@ -1539,32 +1555,60 @@ fn lower_native(
         Instruction::GetGlobal { dst, name } => {
             let name_idx = slot_i(builder, pointer_type, *name as usize);
             let dst_slot = ctx.slot(builder, *dst);
+            // One per-site IcEntry slot (ic_base + site * size_of::<Cell<IcEntry>>),
+            // shared by all three tiers of the downgrade chain.
             let site = ctx.ic_next.get();
             ctx.ic_next.set(site + 1);
             let ic_addr = ctx.ic_base + site * std::mem::size_of::<std::cell::Cell<IcEntry>>();
             let ic_ptr = builder.ins().iconst(pointer_type, ic_addr as i64);
-            let fast_call = builder.ins().call(
+
+            // Tier 1: numeric global IC (f64 stays in SSA on hit, shadowed into
+            // the frame slot by `set_register` with the Number tag).
+            let num_call = builder.ins().call(
                 ctx.refs.get("get_global_number"),
                 &[ctx.vm_param, ctx.constants_param, name_idx, ic_ptr],
             );
-            let fast_status = builder.inst_results(fast_call)[0];
-            let fast_value = builder.inst_results(fast_call)[1];
+            let num_status = builder.inst_results(num_call)[0];
+            let num_value = builder.inst_results(num_call)[1];
             let zero_status = iconst_i32(builder, 0);
-            let ok = builder.ins().icmp(IntCC::Equal, fast_status, zero_status);
-            let ok_block = builder.create_block();
-            let miss_block = builder.create_block();
+            let num_ok = builder.ins().icmp(IntCC::Equal, num_status, zero_status);
+            let num_hit = builder.create_block();
+            let value_ic_block = builder.create_block();
             let done_block = builder.create_block();
-            builder.ins().brif(ok, ok_block, &[], miss_block, &[]);
-            builder.switch_to_block(ok_block);
-            builder.def_var(ctx.vars[*dst as usize], fast_value);
-            let tag = RegKind::Number.tag_code().expect("number tag");
-            let tag_const = iconst_i32(builder, tag);
+            builder
+                .ins()
+                .brif(num_ok, num_hit, &[], value_ic_block, &[]);
+            builder.switch_to_block(num_hit);
+            builder.def_var(ctx.vars[*dst as usize], num_value);
+            let tag_const = iconst_i32(builder, RegKind::Number.tag_code().expect("number tag"));
             builder.ins().call(
                 ctx.refs.get("set_register"),
-                &[ctx.registers_param, dst_slot, fast_value, tag_const],
+                &[ctx.registers_param, dst_slot, num_value, tag_const],
             );
             builder.ins().jump(done_block, &[]);
-            builder.switch_to_block(miss_block);
+
+            // Tier 2: value IC — the helper reads any shaped global binding
+            // through its cached shape offset into `dst_slot`, or returns -1
+            // (miss) without side effects so the full path runs below.
+            builder.switch_to_block(value_ic_block);
+            let val_call = builder.ins().call(
+                ctx.refs.get("get_global_value"),
+                &[
+                    ctx.vm_param,
+                    ctx.registers_param,
+                    dst_slot,
+                    ctx.constants_param,
+                    name_idx,
+                    ic_ptr,
+                ],
+            );
+            let val_status = builder.inst_results(val_call)[0];
+            let val_ok = builder.ins().icmp(IntCC::Equal, val_status, zero_status);
+            let full_block = builder.create_block();
+            builder.ins().brif(val_ok, done_block, &[], full_block, &[]);
+
+            // Tier 3: full `get_global` path (also learns/relearns the IC).
+            builder.switch_to_block(full_block);
             let call = builder.ins().call(
                 ctx.refs.get("get_global"),
                 &[
@@ -1709,7 +1753,6 @@ fn lower_native(
 
             // Stage C D5: `a.length` with a statically-constant "length" key on
             // an Array receiver (the workhorse shape of every loop bound).
-            let mut length_fast_done = false;
             if !key_kind.is_numeric_like() {
                 if let RegKind::StringConst(key_index) = key_kind {
                     let is_length_key = matches!(
@@ -1739,14 +1782,15 @@ fn lower_native(
                         );
                         builder.ins().jump(done_block, &[]);
                         builder.switch_to_block(miss_block);
-                        length_fast_done = true;
                     }
                 }
             }
 
-            // Stage C D5: numeric key fast path — f64 flows straight in (no key
-            // slot materialisation / set_register for the index).
-            if key_kind.is_numeric_like() {
+            // Stage C D3 (ToPropertyKey numeric key exemption): only a static
+            // `Number` register carries a real f64 index in its SSA var; the
+            // other numeric-like kinds hold placeholder values. f64 flows
+            // straight in (no key slot materialisation / set_register).
+            if matches!(key_kind, RegKind::Number) {
                 let key_value = builder.use_var(ctx.vars[*key as usize]);
                 let fast_call = builder.ins().call(
                     ctx.refs.get("array_read_number"),

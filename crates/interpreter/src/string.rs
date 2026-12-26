@@ -93,6 +93,31 @@ impl JsString {
         self.concat(other)
     }
 
+    /// @trace REQ-BAOJS-042 JIT call-entry concat (stage C design D7, task 5.1).
+    /// Consumes `self`; when it is the sole owner of a `Flat` buffer the units of
+    /// `other` are appended in place (spare capacity reused; no fresh node).
+    /// Empty operands and any other shape (rope / shared owner) fall back to the
+    /// rope `concat` logic, preserving byte-for-byte equivalence with `concat`.
+    pub fn concat_inline(mut self, other: &Self) -> Self {
+        if self.is_empty() {
+            return other.clone();
+        }
+        if other.is_empty() {
+            return self.clone();
+        }
+        if Rc::strong_count(&self.0) == 1 {
+            if let Some(cell) = Rc::get_mut(&mut self.0) {
+                if let StrCell::Flat(buf) = cell {
+                    let units = other.as_utf16();
+                    buf.reserve(units.len().max(32));
+                    buf.extend_from_slice(units);
+                    return self;
+                }
+            }
+        }
+        self.concat(other)
+    }
+
     pub fn concat(&self, other: &Self) -> Self {
         if self.is_empty() {
             return other.clone();
