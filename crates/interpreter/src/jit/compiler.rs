@@ -723,6 +723,265 @@ impl JitCompiler {
     }
 }
 
+/// The static peephole decisions computed once per chunk in
+/// [`compute_c3_w2a_peepholes`] and consumed by [`lower_native`].
+struct Peepholes {
+    /// Consumer pc -> { forwarded operand register R -> source slot S }.
+    load_forward: HashMap<usize, HashMap<u32, u32>>,
+    /// `LoadReg` pcs whose `slot_copy` FFI was elided.
+    skip_loadreg: std::collections::HashSet<usize>,
+    /// Deopt resume pc -> ordered `(R, S)` slot repairs to emit after flush.
+    deopt_repairs: HashMap<usize, Vec<(u32, u32)>>,
+    /// Consumer pc -> `(ToPropertyKey.dst K, ToPropertyKey.src S, t_k pc)`.
+    topk_elided: HashMap<usize, (u32, u32, usize)>,
+    /// Elided `ToPropertyKey` pcs.
+    skip_topk: std::collections::HashSet<usize>,
+}
+
+/// True when `instruction` reads `r` as a read-only operand of one of the
+/// native consumer arms whose lowering honours `load_forward`. Returns the
+/// list of registers forwarded by this instruction (empty if it does not
+/// consume any forwarded operand).
+fn forwarded_read_operands(instruction: &Instruction) -> Vec<u32> {
+    match instruction {
+        Instruction::GetProp { object, .. } => vec![*object],
+        Instruction::SetProp { object, src, .. } | Instruction::DefineProp { object, src, .. } => {
+            vec![*object, *src]
+        }
+        Instruction::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
+        Instruction::Unary { src, .. } | Instruction::ToPropertyKey { src, .. } => vec![*src],
+        Instruction::GetElem { object, key, .. } => vec![*object, *key],
+        Instruction::SetElem {
+            object, key, src, ..
+        } => vec![*object, *key, *src],
+        _ => Vec::new(),
+    }
+}
+
+/// Counts total uses and defs of `r` across the whole chunk. Used to prove a
+/// temporary is single-use and single-def (hence dead after its sole consumer
+/// regardless of control flow, including backward jumps).
+fn reg_uses_and_defs(chunk: &Chunk, r: u32) -> (usize, usize) {
+    let mut uses = Vec::new();
+    let mut defs = Vec::new();
+    let mut use_count = 0usize;
+    let mut def_count = 0usize;
+    for instruction in &chunk.instructions {
+        fusion_uses_defs(instruction, &mut uses, &mut defs);
+        for &u in &uses {
+            if u == r {
+                use_count += 1;
+            }
+        }
+        for &d in &defs {
+            if d == r {
+                def_count += 1;
+            }
+        }
+    }
+    (use_count, def_count)
+}
+
+/// True when lowering `pc` cannot deopt (no fallible helper call, no
+/// `StepAction::Deopt`). Only such instructions may sit between an elided
+/// `ToPropertyKey` and its consumer: a deopt in between would resume at a pc
+/// after the `ToPropertyKey`, where the interpreter would read the stale
+/// `K` slot.
+fn instruction_infallible(chunk: &Chunk, analysis: &Analysis, pc: usize) -> bool {
+    if analysis.action[pc] != StepAction::Native {
+        return false;
+    }
+    match &chunk.instructions[pc] {
+        Instruction::Const { .. } | Instruction::Pop { .. } => true,
+        Instruction::LoadReg { slot, .. } | Instruction::Move { src: slot, .. } => {
+            !is_cell_local(chunk, *slot)
+        }
+        Instruction::StoreReg { slot, .. } => !is_cell_local(chunk, *slot),
+        Instruction::Binary { op, lhs, rhs, .. } => {
+            let l = analysis.env_at[pc][*lhs as usize];
+            let r = analysis.env_at[pc][*rhs as usize];
+            (l.is_numeric_like() && r.is_numeric_like())
+                || (matches!(op, BinaryOp::StrictEq | BinaryOp::StrictNe)
+                    && matches!(
+                        (l, r),
+                        (RegKind::TypeOfTag(_), RegKind::StringConst(_))
+                            | (RegKind::StringConst(_), RegKind::TypeOfTag(_))
+                            | (RegKind::StringConst(_), RegKind::StringConst(_))
+                    ))
+        }
+        _ => false,
+    }
+}
+
+/// Static peepholes for C3-W2a:
+/// - **A (LoadReg slot forwarding)**: when a `LoadReg { dst: R, slot: S }`
+///   feeds exactly one read-only consumer in the same block within 8
+///   instructions, no instruction between them uses or defines `S` or `R`,
+///   the consumer is not a block start (no external jump can enter it), and
+///   `R` is dead after the consumer, skip the `slot_copy` FFI and read `S`
+///   directly in the consumer. Deopt resume points in `p+1..=consumer`
+///   receive `(R, S)` slot repairs (valid because `S` is unchanged there).
+/// - **B (Number `ToPropertyKey` elision)**: when `ToPropertyKey { dst: K,
+///   src: S }` with `env[S] == Number` feeds a `GetElem`/`SetElem` key `K`
+///   within 1–3 instructions in the same block, with no intervening def/use
+///   of `K` or `S`, no later use of `K`, and a non-block-start consumer,
+///   elide the helper and let the consumer read `S` directly. Any deopt from
+///   the consumer resumes at the `ToPropertyKey` pc so the interpreter
+///   re-materialises `K`.
+fn compute_c3_w2a_peepholes(chunk: &Chunk, analysis: &Analysis) -> Peepholes {
+    let mut out = Peepholes {
+        load_forward: HashMap::new(),
+        skip_loadreg: std::collections::HashSet::new(),
+        deopt_repairs: HashMap::new(),
+        topk_elided: HashMap::new(),
+        skip_topk: std::collections::HashSet::new(),
+    };
+    let registers = chunk.registers as usize;
+    let n = chunk.instructions.len();
+    let mut uses = Vec::new();
+    let mut defs = Vec::new();
+
+    // --- A: LoadReg forwarding ---
+    for (p, instruction) in chunk.instructions.iter().enumerate() {
+        let Instruction::LoadReg { dst: r, slot: s } = instruction else {
+            continue;
+        };
+        if is_cell_local(chunk, *s)
+            || *r as usize >= registers
+            || *s as usize >= registers
+            || analysis.action[p] != StepAction::Native
+        {
+            continue;
+        }
+        let block = analysis.block_of[p];
+        if block == usize::MAX || block >= analysis.blocks.len() {
+            continue;
+        }
+        let end = analysis.blocks[block].end.min(p + 9).min(n);
+        for consumer in (p + 1)..end {
+            let operands = forwarded_read_operands(&chunk.instructions[consumer]);
+            if !operands.contains(r) {
+                continue;
+            }
+            // The consumer must not be a block start: a jump from elsewhere
+            // could enter it with a different S.
+            if analysis.block_of[consumer] != block || consumer == analysis.blocks[block].start {
+                continue;
+            }
+            // A fusion-matching `Add` consumer (`add_take`) requires its lhs
+            // register to stay distinct from `take_slot`; leave it alone.
+            if let Instruction::Binary {
+                dst: f_dst,
+                op: BinaryOp::Add,
+                lhs: f_lhs,
+                rhs: f_rhs,
+            } = &chunk.instructions[consumer]
+                && add_take_fusion_slot(chunk, consumer, *f_dst, *f_lhs, *f_rhs).is_some()
+            {
+                break;
+            }
+            // Nothing between p and consumer may use or define S or R.
+            let mut clean = true;
+            for mid in (p + 1)..consumer {
+                fusion_uses_defs(&chunk.instructions[mid], &mut uses, &mut defs);
+                if uses.contains(s) || uses.contains(r) || defs.contains(s) || defs.contains(r) {
+                    clean = false;
+                    break;
+                }
+            }
+            if !clean {
+                break;
+            }
+            // R must be single-def at p and single-use at this consumer so
+            // it is dead after the consumer under any control flow.
+            let (uses_r, defs_r) = reg_uses_and_defs(chunk, *r);
+            if uses_r != 1 || defs_r != 1 {
+                break;
+            }
+            out.skip_loadreg.insert(p);
+            out.load_forward.entry(consumer).or_default().insert(*r, *s);
+            // Deopt resume points in p+1..=consumer still need R=S.
+            for repair_pc in (p + 1)..=consumer {
+                out.deopt_repairs
+                    .entry(repair_pc)
+                    .or_default()
+                    .push((*r, *s));
+            }
+            break;
+        }
+    }
+
+    // --- B: Number ToPropertyKey elision ---
+    for (t, instruction) in chunk.instructions.iter().enumerate() {
+        let Instruction::ToPropertyKey { dst: k, src: s } = instruction else {
+            continue;
+        };
+        if analysis.action[t] != StepAction::Native || *k as usize >= registers {
+            continue;
+        }
+        // Apply Task A forwarding at t to obtain the effective Number source.
+        let eff_s = out
+            .load_forward
+            .get(&t)
+            .and_then(|map| map.get(s))
+            .copied()
+            .unwrap_or(*s);
+        if eff_s as usize >= registers
+            || is_cell_local(chunk, eff_s)
+            || *k == eff_s
+            || *k == *s
+            || !matches!(analysis.env_at[t][eff_s as usize], RegKind::Number)
+        {
+            continue;
+        }
+        let block = analysis.block_of[t];
+        if block == usize::MAX || block >= analysis.blocks.len() {
+            continue;
+        }
+        let end = analysis.blocks[block].end.min(t + 4).min(n);
+        for consumer in (t + 1)..end {
+            let is_elem = matches!(
+                chunk.instructions[consumer],
+                Instruction::GetElem { key, .. } | Instruction::SetElem { key, .. } if key == *k
+            );
+            if !is_elem {
+                continue;
+            }
+            if analysis.block_of[consumer] != block || consumer == analysis.blocks[block].start {
+                continue;
+            }
+            // The consumer itself must be fully lowered natively: if it were
+            // a `StepAction::Deopt` point, the interpreter would resume at the
+            // consumer pc with the elided `K` still unmaterialised.
+            if analysis.action[consumer] != StepAction::Native {
+                continue;
+            }
+            let mut clean = true;
+            for mid in (t + 1)..consumer {
+                fusion_uses_defs(&chunk.instructions[mid], &mut uses, &mut defs);
+                if uses.contains(k)
+                    || uses.contains(&eff_s)
+                    || defs.contains(k)
+                    || defs.contains(&eff_s)
+                    || !instruction_infallible(chunk, analysis, mid)
+                {
+                    clean = false;
+                    break;
+                }
+            }
+            let (uses_k, defs_k) = reg_uses_and_defs(chunk, *k);
+            if !clean || uses_k != 1 || defs_k != 1 {
+                break;
+            }
+            out.skip_topk.insert(t);
+            out.topk_elided.insert(consumer, (*k, eff_s, t));
+            break;
+        }
+    }
+
+    out
+}
+
 /// Lowers the whole chunk body (stage-B v3): entry parameter loads + guard,
 /// one CLIF block per reachable bytecode block, per-instruction lowering with
 /// slot-resident materialisation (rule M) and slot-shadow writes (rule W),
@@ -799,6 +1058,7 @@ fn build_function(
         .collect();
     let first_block = clif_blocks[0];
 
+    let peepholes = compute_c3_w2a_peepholes(chunk, analysis);
     let ctx = Ctx {
         chunk,
         analysis,
@@ -818,6 +1078,11 @@ fn build_function(
         throw_block: builder.create_block(),
         ic_base,
         ic_next: std::cell::Cell::new(0),
+        load_forward: peepholes.load_forward,
+        skip_loadreg: peepholes.skip_loadreg,
+        deopt_repairs: peepholes.deopt_repairs,
+        topk_elided: peepholes.topk_elided,
+        skip_topk: peepholes.skip_topk,
     };
     let zero_status = iconst_i32(builder, 0);
     builder.def_var(ctx.status_var, zero_status);
@@ -914,6 +1179,7 @@ fn build_function(
         for pc in block.start..block.end {
             if analysis.action[pc] == StepAction::Deopt {
                 emit_flush(builder, &ctx, pc);
+                emit_deopt_repairs(builder, &ctx, pc);
                 emit_deopt_return(
                     builder,
                     refs,
@@ -947,6 +1213,7 @@ fn build_function(
     }
 
     builder.switch_to_block(fallthrough_deopt_block);
+    emit_deopt_repairs(builder, &ctx, n);
     let resume_pc = i32::try_from(n).unwrap_or(i32::MAX);
     emit_deopt_return(
         builder,
@@ -977,8 +1244,9 @@ struct Ctx<'a> {
     /// Status of the last fallible helper call (`0` ok, `-1` deopt, `-2`
     /// throw); read by the deferred slow-path blocks.
     status_var: Variable,
-    /// `(pc, slow_check_block, deopt_block)` triples deferred from every
-    /// fallible helper call site.
+    /// `(resume_pc, slow_check_block, deopt_block)` triples deferred from every
+    /// fallible helper call site. `resume_pc` is normally the instruction pc,
+    /// but may point earlier when a `ToPropertyKey` was elided (C3-W2a B).
     slow_paths: std::cell::RefCell<Vec<(usize, Block, Block)>>,
     /// Shared `return -2` block for pending JS exceptions.
     throw_block: Block,
@@ -987,12 +1255,34 @@ struct Ctx<'a> {
     ic_base: usize,
     /// Per-function counter assigning IC site indices in bytecode order.
     ic_next: std::cell::Cell<usize>,
+    /// C3-W2a A: consumer pc -> { forwarded operand register R -> source slot S }.
+    load_forward: HashMap<usize, HashMap<u32, u32>>,
+    /// C3-W2a A: LoadReg pcs whose `slot_copy` FFI was elided.
+    skip_loadreg: std::collections::HashSet<usize>,
+    /// C3-W2a A: deopt pc -> ordered `(R, S)` slot repairs to emit after flush.
+    deopt_repairs: HashMap<usize, Vec<(u32, u32)>>,
+    /// C3-W2a B: consumer pc -> `(ToPropertyKey.dst K, ToPropertyKey.src S, t_k pc)`.
+    topk_elided: HashMap<usize, (u32, u32, usize)>,
+    /// C3-W2a B: elided `ToPropertyKey` pcs.
+    skip_topk: std::collections::HashSet<usize>,
 }
 
 impl Ctx<'_> {
     /// A register index as a pointer-width CLIF value.
     fn slot(&self, builder: &mut FunctionBuilder<'_>, register: u32) -> Value {
         slot_i(builder, self.pointer_type, register as usize)
+    }
+
+    /// C3-W2a A: effective register to read at `pc` after applying
+    /// `skip_loadreg` forwarding (`load_forward` maps a forwarded register R
+    /// onto its authoritative slot S); returns `register` unchanged when no
+    /// forward applies at `pc`.
+    fn forwarded_register(&self, pc: usize, register: u32) -> u32 {
+        self.load_forward
+            .get(&pc)
+            .and_then(|map| map.get(&register))
+            .copied()
+            .unwrap_or(register)
     }
 }
 
@@ -1033,7 +1323,7 @@ fn fill_slow_paths(builder: &mut FunctionBuilder<'_>, ctx: &Ctx<'_>, refs: &Help
     builder.switch_to_block(ctx.throw_block);
     let threw = iconst_i32(builder, -2);
     builder.ins().return_(&[threw]);
-    for (pc, slow_check, deopt_block) in ctx.slow_paths.borrow().iter() {
+    for (resume_pc, slow_check, deopt_block) in ctx.slow_paths.borrow().iter() {
         builder.switch_to_block(*slow_check);
         let status = builder.use_var(ctx.status_var);
         let minus_one = iconst_i32(builder, -1);
@@ -1042,12 +1332,13 @@ fn fill_slow_paths(builder: &mut FunctionBuilder<'_>, ctx: &Ctx<'_>, refs: &Help
             .ins()
             .brif(is_deopt, *deopt_block, &[], ctx.throw_block, &[]);
         builder.switch_to_block(*deopt_block);
-        emit_flush(builder, ctx, *pc);
+        emit_flush(builder, ctx, *resume_pc);
+        emit_deopt_repairs(builder, ctx, *resume_pc);
         emit_deopt_return(
             builder,
             refs,
             DeoptReason::UnsupportedInstruction,
-            i32::try_from(*pc).unwrap_or(i32::MAX),
+            i32::try_from(*resume_pc).unwrap_or(i32::MAX),
         );
     }
 }
@@ -1115,6 +1406,19 @@ fn finish_fallible(
     pc: usize,
     call: cranelift_codegen::ir::Inst,
 ) {
+    finish_fallible_at(builder, ctx, pc, None, call);
+}
+
+/// Same as [`finish_fallible`] with an explicit deopt `resume_pc` override:
+/// used when an elided `ToPropertyKey` must be re-executed by the interpreter
+/// on the slow path (C3-W2a B).
+fn finish_fallible_at(
+    builder: &mut FunctionBuilder<'_>,
+    ctx: &Ctx<'_>,
+    pc: usize,
+    resume_override: Option<usize>,
+    call: cranelift_codegen::ir::Inst,
+) {
     let status = builder.inst_results(call)[0];
     builder.def_var(ctx.status_var, status);
     let zero = iconst_i32(builder, 0);
@@ -1122,10 +1426,29 @@ fn finish_fallible(
     let ok_block = builder.create_block();
     let slow_check = builder.create_block();
     builder.ins().brif(ok, ok_block, &[], slow_check, &[]);
-    ctx.slow_paths
-        .borrow_mut()
-        .push((pc, slow_check, builder.create_block()));
+    ctx.slow_paths.borrow_mut().push((
+        resume_override.unwrap_or(pc),
+        slow_check,
+        builder.create_block(),
+    ));
     builder.switch_to_block(ok_block);
+}
+
+/// Emits the deferred `slot_copy` repairs for an elided `LoadReg` (C3-W2a A).
+/// Called AFTER [`emit_flush`] so a non-slot-resident source slot already holds
+/// its freshly flushed authoritative value.
+fn emit_deopt_repairs(builder: &mut FunctionBuilder<'_>, ctx: &Ctx<'_>, pc: usize) {
+    let Some(repairs) = ctx.deopt_repairs.get(&pc) else {
+        return;
+    };
+    for &(r, s) in repairs {
+        let dst_slot = ctx.slot(builder, r);
+        let src_slot = ctx.slot(builder, s);
+        builder.ins().call(
+            ctx.refs.get("slot_copy"),
+            &[ctx.registers_param, dst_slot, src_slot],
+        );
+    }
 }
 
 /// Local mirror of `cfg::instruction_uses_defs` (cfg.rs is outside this
@@ -1282,12 +1605,20 @@ fn collect_instruction_registers(instruction: &Instruction, out: &mut Vec<u32>) 
         | Instruction::JumpIfTrue { condition, .. }
         | Instruction::JumpIfNullish { condition, .. }
         | Instruction::JumpIfUndefined { condition, .. } => out.push(*condition),
-        Instruction::Call { dst, function, args } => {
+        Instruction::Call {
+            dst,
+            function,
+            args,
+        } => {
             out.push(*dst);
             out.push(*function);
             out.extend(args.iter().copied());
         }
-        Instruction::CallSpread { dst, function, args } => {
+        Instruction::CallSpread {
+            dst,
+            function,
+            args,
+        } => {
             out.push(*dst);
             out.push(*function);
             out.push(*args);
@@ -1471,6 +1802,13 @@ fn lower_native(
                     ],
                 );
                 finish_fallible(builder, ctx, pc, call);
+            } else if ctx.skip_loadreg.contains(&pc) {
+                // C3-W2a A: the sole consumer reads from S directly and R is
+                // dead afterwards. Skip the `slot_copy` FFI; if any deopt
+                // happens at/after the consumer, `emit_deopt_repairs` will
+                // materialise R=S from the (already flushed) S slot.
+                let value = builder.use_var(ctx.vars[src_register as usize]);
+                builder.def_var(ctx.vars[dst_register as usize], value);
             } else if analysis.slot_resident[dst_register as usize] {
                 // Rule W/M: the destination slot receives the source value
                 // and the var stays in sync for SSA-classified kinds.
@@ -1622,8 +1960,13 @@ fn lower_native(
         }
         Instruction::Binary { dst, op, lhs, rhs } => {
             let dst_register = *dst;
-            let left_kind = env[*lhs as usize];
-            let right_kind = env[*rhs as usize];
+            let raw_lhs = *lhs;
+            let raw_rhs = *rhs;
+            let lhs = ctx.forwarded_register(pc, raw_lhs);
+            let rhs = ctx.forwarded_register(pc, raw_rhs);
+            let fusion_eligible = lhs == raw_lhs && rhs == raw_rhs;
+            let left_kind = env[lhs as usize];
+            let right_kind = env[rhs as usize];
             // SSA fast path (stage A numeric lowering plus the typeof/string
             // fold) or a compile-time fold; both leave a CLIF value in the
             // var, so a slot-resident destination is shadowed with rule W.
@@ -1635,8 +1978,8 @@ fn lower_native(
                         | (RegKind::StringConst(_), RegKind::StringConst(_))
                 );
             if left_kind.is_numeric_like() && right_kind.is_numeric_like() || foldable {
-                let left = builder.use_var(ctx.vars[*lhs as usize]);
-                let right = builder.use_var(ctx.vars[*rhs as usize]);
+                let left = builder.use_var(ctx.vars[lhs as usize]);
+                let right = builder.use_var(ctx.vars[rhs as usize]);
                 let result = lower_binary(
                     builder, chunk, op, left_kind, right_kind, left, right, ctx.refs,
                 )?;
@@ -1656,13 +1999,22 @@ fn lower_native(
             // Helper path: materialise both operands and call `add` (string
             // concat) or `binary`; the destination kind is Heap so the ghost
             // var is never read.
-            ensure_in_slot_raw(builder, ctx, *lhs, left_kind);
-            ensure_in_slot_raw(builder, ctx, *rhs, right_kind);
+            ensure_in_slot_raw(builder, ctx, lhs, left_kind);
+            ensure_in_slot_raw(builder, ctx, rhs, right_kind);
             let dst_slot = ctx.slot(builder, dst_register);
-            let lhs_slot = ctx.slot(builder, *lhs);
-            let rhs_slot = ctx.slot(builder, *rhs);
+            let lhs_slot = ctx.slot(builder, lhs);
+            let rhs_slot = ctx.slot(builder, rhs);
+            // `add_take` fusion is judged on the raw registers: a forwarded
+            // operand would alias the take slot (the fusion guard requires
+            // four distinct slots), and A already excludes fusion-matching
+            // consumers.
+            let fused = if fusion_eligible {
+                add_take_fusion_slot(chunk, pc, dst_register, lhs, rhs)
+            } else {
+                None
+            };
             let call = if matches!(op, BinaryOp::Add) {
-                if let Some(take_slot) = add_take_fusion_slot(chunk, pc, dst_register, *lhs, *rhs) {
+                if let Some(take_slot) = fused {
                     let take_slot_value = ctx.slot(builder, take_slot);
                     builder.ins().call(
                         ctx.refs.get("add_take"),
@@ -1692,7 +2044,8 @@ fn lower_native(
         }
         Instruction::Unary { dst, op, src } => {
             let dst_register = *dst;
-            let src_kind = env[*src as usize];
+            let src = ctx.forwarded_register(pc, *src);
+            let src_kind = env[src as usize];
             let result_is_heap = match src_kind {
                 RegKind::Undefined | RegKind::Null | RegKind::Number | RegKind::Boolean => false,
                 RegKind::TypeOfTag(_) => matches!(op, UnaryOp::TypeOf),
@@ -1703,7 +2056,7 @@ fn lower_native(
                 // Stage-A path: a CLIF value in the var, plus the rule W
                 // slot shadow (TypeOfTag writes the token, numbers/booleans
                 // write a tagged f64).
-                let operand = builder.use_var(ctx.vars[*src as usize]);
+                let operand = builder.use_var(ctx.vars[src as usize]);
                 let result = lower_unary(builder, chunk, op, src_kind, operand, ctx.refs)?;
                 builder.def_var(ctx.vars[dst_register as usize], result);
                 if analysis.slot_resident[dst_register as usize] {
@@ -1732,9 +2085,9 @@ fn lower_native(
             }
             // Helper path: materialise the source, apply `unary` on the slot;
             // the destination kind is Heap so the ghost var is never read.
-            ensure_in_slot_raw(builder, ctx, *src, src_kind);
+            ensure_in_slot_raw(builder, ctx, src, src_kind);
             let dst_slot = ctx.slot(builder, dst_register);
-            let src_slot = ctx.slot(builder, *src);
+            let src_slot = ctx.slot(builder, src);
             let op_code = iconst_i32(builder, *op as u8 as i32);
             let call = builder.ins().call(
                 ctx.refs.get("unary"),
@@ -1954,10 +2307,11 @@ fn lower_native(
             Ok(false)
         }
         Instruction::GetProp { dst, object, name } => {
-            ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
+            let object = ctx.forwarded_register(pc, *object);
+            ensure_in_slot_raw(builder, ctx, object, env[object as usize]);
             let name_idx = slot_i(builder, pointer_type, *name as usize);
             let dst_slot = ctx.slot(builder, *dst);
-            let object_slot = ctx.slot(builder, *object);
+            let object_slot = ctx.slot(builder, object);
             let site = ctx.ic_next.get();
             ctx.ic_next.set(site + 1);
             let ic_addr = ctx.ic_base + site * std::mem::size_of::<std::cell::Cell<IcEntry>>();
@@ -1978,11 +2332,13 @@ fn lower_native(
             Ok(false)
         }
         Instruction::SetProp { object, name, src } => {
-            ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
-            ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
+            let object = ctx.forwarded_register(pc, *object);
+            let src = ctx.forwarded_register(pc, *src);
+            ensure_in_slot_raw(builder, ctx, object, env[object as usize]);
+            ensure_in_slot_raw(builder, ctx, src, env[src as usize]);
             let name_idx = slot_i(builder, pointer_type, *name as usize);
-            let object_slot = ctx.slot(builder, *object);
-            let src_slot = ctx.slot(builder, *src);
+            let object_slot = ctx.slot(builder, object);
+            let src_slot = ctx.slot(builder, src);
             let site = ctx.ic_next.get();
             ctx.ic_next.set(site + 1);
             let ic_addr = ctx.ic_base + site * std::mem::size_of::<std::cell::Cell<IcEntry>>();
@@ -2003,11 +2359,13 @@ fn lower_native(
             Ok(false)
         }
         Instruction::DefineProp { object, name, src } => {
-            ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
-            ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
+            let object = ctx.forwarded_register(pc, *object);
+            let src = ctx.forwarded_register(pc, *src);
+            ensure_in_slot_raw(builder, ctx, object, env[object as usize]);
+            ensure_in_slot_raw(builder, ctx, src, env[src as usize]);
             let name_idx = slot_i(builder, pointer_type, *name as usize);
-            let object_slot = ctx.slot(builder, *object);
-            let src_slot = ctx.slot(builder, *src);
+            let object_slot = ctx.slot(builder, object);
+            let src_slot = ctx.slot(builder, src);
             let call = builder.ins().call(
                 ctx.refs.get("define_prop"),
                 &[
@@ -2023,9 +2381,18 @@ fn lower_native(
             Ok(false)
         }
         Instruction::GetElem { dst, object, key } => {
-            ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
-            let object_slot = ctx.slot(builder, *object);
-            let key_kind = env[*key as usize];
+            let topk = ctx.topk_elided.get(&pc).copied();
+            let resume_override = topk.map(|(_, _, t_pc)| t_pc);
+            let object = ctx.forwarded_register(pc, *object);
+            // C3-W2a B: an elided Number `ToPropertyKey` consumer reads the
+            // original Number source register S as its key.
+            let key = match topk {
+                Some((_, s, _)) => s,
+                None => ctx.forwarded_register(pc, *key),
+            };
+            ensure_in_slot_raw(builder, ctx, object, env[object as usize]);
+            let object_slot = ctx.slot(builder, object);
+            let key_kind = env[key as usize];
             let done_block = builder.create_block();
 
             // Stage C D5: `a.length` with a statically-constant "length" key on
@@ -2068,7 +2435,7 @@ fn lower_native(
             // other numeric-like kinds hold placeholder values. f64 flows
             // straight in (no key slot materialisation / set_register).
             if matches!(key_kind, RegKind::Number) {
-                let key_value = builder.use_var(ctx.vars[*key as usize]);
+                let key_value = builder.use_var(ctx.vars[key as usize]);
                 let fast_call = builder.ins().call(
                     ctx.refs.get("array_read_number"),
                     &[ctx.registers_param, object_slot, key_value],
@@ -2093,9 +2460,9 @@ fn lower_native(
                 builder.switch_to_block(miss_block);
             }
 
-            ensure_in_slot_raw(builder, ctx, *key, env[*key as usize]);
+            ensure_in_slot_raw(builder, ctx, key, env[key as usize]);
             let dst_slot = ctx.slot(builder, *dst);
-            let key_slot = ctx.slot(builder, *key);
+            let key_slot = ctx.slot(builder, key);
             let array_call = builder.ins().call(
                 ctx.refs.get("get_elem_array"),
                 &[ctx.registers_param, dst_slot, object_slot, key_slot],
@@ -2119,7 +2486,7 @@ fn lower_native(
                     key_slot,
                 ],
             );
-            finish_fallible(builder, ctx, pc, call);
+            finish_fallible_at(builder, ctx, pc, resume_override, call);
             builder.ins().jump(next_block, &[]);
             builder.switch_to_block(next_block);
             builder.ins().jump(done_block, &[]);
@@ -2127,18 +2494,28 @@ fn lower_native(
             Ok(false)
         }
         Instruction::SetElem { object, key, src } => {
-            ensure_in_slot_raw(builder, ctx, *object, env[*object as usize]);
-            let object_slot = ctx.slot(builder, *object);
+            let topk = ctx.topk_elided.get(&pc).copied();
+            let resume_override = topk.map(|(_, _, t_pc)| t_pc);
+            let object = ctx.forwarded_register(pc, *object);
+            let src = ctx.forwarded_register(pc, *src);
+            // C3-W2a B: an elided Number `ToPropertyKey` consumer reads the
+            // original Number source register S as its key.
+            let key = match topk {
+                Some((_, s, _)) => s,
+                None => ctx.forwarded_register(pc, *key),
+            };
+            ensure_in_slot_raw(builder, ctx, object, env[object as usize]);
+            let object_slot = ctx.slot(builder, object);
             let done_block = builder.create_block();
             // Stage C D5: when key and src are statically-Number SSA registers
             // the f64s flow straight into the array-number writer (no slot
             // materialisation, no set_register for either operand). A Number
             // store carries no Rc edge, so no barrier is needed on this path.
-            if matches!(env[*key as usize], RegKind::Number)
-                && matches!(env[*src as usize], RegKind::Number)
+            if matches!(env[key as usize], RegKind::Number)
+                && matches!(env[src as usize], RegKind::Number)
             {
-                let key_value = builder.use_var(ctx.vars[*key as usize]);
-                let src_value = builder.use_var(ctx.vars[*src as usize]);
+                let key_value = builder.use_var(ctx.vars[key as usize]);
+                let src_value = builder.use_var(ctx.vars[src as usize]);
                 let fast_call = builder.ins().call(
                     ctx.refs.get("array_write_number"),
                     &[
@@ -2159,10 +2536,10 @@ fn lower_native(
                 builder.ins().jump(done_block, &[]);
                 builder.switch_to_block(miss_block);
             }
-            ensure_in_slot_raw(builder, ctx, *key, env[*key as usize]);
-            ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
-            let key_slot = ctx.slot(builder, *key);
-            let src_slot = ctx.slot(builder, *src);
+            ensure_in_slot_raw(builder, ctx, key, env[key as usize]);
+            ensure_in_slot_raw(builder, ctx, src, env[src as usize]);
+            let key_slot = ctx.slot(builder, key);
+            let src_slot = ctx.slot(builder, src);
             let array_call = builder.ins().call(
                 ctx.refs.get("set_elem_array"),
                 &[
@@ -2192,15 +2569,23 @@ fn lower_native(
                     src_slot,
                 ],
             );
-            finish_fallible(builder, ctx, pc, call);
+            finish_fallible_at(builder, ctx, pc, resume_override, call);
             builder.ins().jump(done_block, &[]);
             builder.switch_to_block(done_block);
             Ok(false)
         }
         Instruction::ToPropertyKey { dst, src } => {
-            ensure_in_slot_raw(builder, ctx, *src, env[*src as usize]);
+            if ctx.skip_topk.contains(&pc) {
+                // C3-W2a B: a Number-key ToPropertyKey immediately before a
+                // matching GetElem/SetElem. The consumer reads S directly and
+                // any deopt from the consumer resumes at this pc (the
+                // interpreter re-executes ToPropertyKey so K is materialised).
+                return Ok(false);
+            }
+            let src = ctx.forwarded_register(pc, *src);
+            ensure_in_slot_raw(builder, ctx, src, env[src as usize]);
             let dst_slot = ctx.slot(builder, *dst);
-            let src_slot = ctx.slot(builder, *src);
+            let src_slot = ctx.slot(builder, src);
             let call = builder.ins().call(
                 ctx.refs.get("to_property_key"),
                 &[ctx.registers_param, dst_slot, src_slot],
