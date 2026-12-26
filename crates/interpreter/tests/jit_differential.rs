@@ -859,3 +859,42 @@ fn stage_b_shape_gate() {
         "expected whole-chunk rejection for the generator body"
     );
 }
+
+#[test]
+fn stage_c2_string_add_take_in_place() {
+    let actual = assert_tiers_agree_native(
+        "function f() { var s = \"\"; var i = 0; while (i < 200) { s = s + \"ab\"; i = i + 1; } return s; } f();",
+        true,
+    );
+    assert_eq!(
+        actual,
+        key(&Value::String(JsString::from_str(&"ab".repeat(200))))
+    );
+}
+
+#[test]
+fn stage_c2_string_add_take_aliased_falls_back_to_rope() {
+    let actual = assert_tiers_agree_native(
+        "function g() { var s = \"x\"; var t = s; var i = 0; while (i < 50) { s = s + \"y\"; i = i + 1; } return t.length * 1000 + s.length; } g();",
+        true,
+    );
+    assert_eq!(actual, number_key(1051.0));
+}
+
+#[test]
+fn stage_c2_string_add_take_number_sum_fallback() {
+    let actual = assert_tiers_agree_native(
+        "function h() { var n = \"s\"; n = 0; var i = 0; while (i < 100) { n = n + i; i = i + 1; } return n; } h();",
+        true,
+    );
+    assert_eq!(actual, number_key(4950.0));
+}
+
+#[test]
+fn stage_c2_string_add_take_mixed_operand_restores_and_deopts() {
+    let actual = assert_tiers_agree_native(
+        "function m() { var s = \"a\"; var i = 0; while (i < 3) { s = s + i; i = i + 1; } return s; } var r = m(); r.length * 10 + (r === \"a012\" ? 1 : 0);",
+        true,
+    );
+    assert_eq!(actual, number_key(41.0));
+}

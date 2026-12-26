@@ -353,6 +353,8 @@ static HELPERS: &[(&str, &[PType], &[PType])] = &[
     ("set_elem_array", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
     ("to_property_key", &[PPtr, PPtr, PPtr], &[PI32]),
     ("add", &[PPtr, PPtr, PPtr, PPtr], &[PI32]),
+    // @trace REQ-BAOJS-042 G2 fused string/owned-take `Add` + `StoreReg`.
+    ("add_take", &[PPtr, PPtr, PPtr, PPtr, PPtr], &[PI32]),
     ("binary", &[PPtr, PPtr, PI32, PPtr, PPtr], &[PI32]),
     ("unary", &[PPtr, PPtr, PI32, PPtr], &[PI32]),
     ("ic_read_number", &[PPtr, PPtr, PPtr], &[PI32, PF64]),
@@ -460,6 +462,7 @@ fn helper_address(name: &str) -> *const u8 {
         "set_elem" => helper_fns::jit_helper_set_elem as *const () as *const u8,
         "to_property_key" => helper_fns::jit_helper_to_property_key as *const () as *const u8,
         "add" => helper_fns::jit_helper_add as *const () as *const u8,
+        "add_take" => helper_fns::jit_helper_add_take as *const () as *const u8,
         "ic_read_number" => helper_fns::jit_helper_ic_read_number as *const () as *const u8,
         "ic_write_number" => helper_fns::jit_helper_ic_write_number as *const () as *const u8,
         "array_read_number" => helper_fns::jit_helper_array_read_number as *const () as *const u8,
@@ -1125,6 +1128,266 @@ fn finish_fallible(
     builder.switch_to_block(ok_block);
 }
 
+/// Local mirror of `cfg::instruction_uses_defs` (cfg.rs is outside this
+/// file's write domain): pushes the registers an instruction reads/writes with
+/// the same conservative semantics (unknown instructions count every operand
+/// as a use, no def). Used solely by [`add_take_fusion_slot`].
+fn fusion_uses_defs(instruction: &Instruction, uses: &mut Vec<u32>, defs: &mut Vec<u32>) {
+    uses.clear();
+    defs.clear();
+    match instruction {
+        Instruction::Const { dst, .. } => defs.push(*dst),
+        Instruction::LoadReg { dst, slot } => {
+            uses.push(*slot);
+            defs.push(*dst);
+        }
+        Instruction::Move { dst, src } | Instruction::Unary { dst, src, .. } => {
+            uses.push(*src);
+            defs.push(*dst);
+        }
+        Instruction::StoreReg { slot, src } | Instruction::InitReg { slot, src } => {
+            uses.push(*src);
+            defs.push(*slot);
+        }
+        Instruction::Binary { dst, lhs, rhs, .. } => {
+            uses.push(*lhs);
+            uses.push(*rhs);
+            defs.push(*dst);
+        }
+        Instruction::Jump { .. } | Instruction::ReturnUndefined => {}
+        Instruction::JumpIfFalse { condition, .. } | Instruction::JumpIfTrue { condition, .. } => {
+            uses.push(*condition);
+        }
+        Instruction::Call {
+            dst,
+            function,
+            args,
+        } => {
+            uses.push(*function);
+            uses.extend(args.iter().copied());
+            defs.push(*dst);
+        }
+        Instruction::CallMethod {
+            dst,
+            function,
+            this,
+            args,
+        } => {
+            uses.push(*function);
+            uses.push(*this);
+            uses.extend(args.iter().copied());
+            defs.push(*dst);
+        }
+        Instruction::Return { src }
+        | Instruction::SetGlobal { src, .. }
+        | Instruction::InitGlobal { src, .. }
+        | Instruction::DefineGlobal { src, .. }
+        | Instruction::Throw { src }
+        | Instruction::SetUpvalue { src, .. } => uses.push(*src),
+        Instruction::Pop { src } => defs.push(*src),
+        Instruction::MakeFunction { dst, .. }
+        | Instruction::GetGlobal { dst, .. }
+        | Instruction::GetGlobalOrUndefined { dst, .. }
+        | Instruction::TypeOfGlobal { dst, .. }
+        | Instruction::LoadSelf { dst }
+        | Instruction::NewObject { dst }
+        | Instruction::NewArray { dst, .. }
+        | Instruction::GetUpvalue { dst, .. } => defs.push(*dst),
+        Instruction::GetProp { dst, object, .. } => {
+            uses.push(*object);
+            defs.push(*dst);
+        }
+        Instruction::SetProp { object, src, .. } | Instruction::DefineProp { object, src, .. } => {
+            uses.push(*object);
+            uses.push(*src);
+        }
+        Instruction::GetElem { dst, object, key } => {
+            uses.push(*object);
+            uses.push(*key);
+            defs.push(*dst);
+        }
+        Instruction::SetElem {
+            object, key, src, ..
+        }
+        | Instruction::DefineElem { object, key, src } => {
+            uses.push(*object);
+            uses.push(*key);
+            uses.push(*src);
+        }
+        Instruction::ToPropertyKey { dst, src } => {
+            uses.push(*src);
+            defs.push(*dst);
+        }
+        Instruction::ResetLexical { slots } => defs.extend(slots.iter().copied()),
+        _ => {
+            // Conservative fallback for every other instruction: every
+            // register operand is a use (no defs), matching cfg.rs.
+            let mut operands = Vec::new();
+            collect_instruction_registers(instruction, &mut operands);
+            uses.extend(operands);
+        }
+    }
+}
+
+/// Conservative register-operand collection for the `fusion_uses_defs`
+/// fallback (mirrors `cfg::instruction_registers` without accessing its
+/// private implementation).
+fn collect_instruction_registers(instruction: &Instruction, out: &mut Vec<u32>) {
+    match instruction {
+        Instruction::Const { dst, .. }
+        | Instruction::MakeFunction { dst, .. }
+        | Instruction::GetGlobal { dst, .. }
+        | Instruction::GetGlobalOrUndefined { dst, .. }
+        | Instruction::TypeOfGlobal { dst, .. }
+        | Instruction::LoadSelf { dst }
+        | Instruction::NewObject { dst }
+        | Instruction::NewArray { dst, .. }
+        | Instruction::GetUpvalue { dst, .. }
+        | Instruction::SuperProp { dst, .. }
+        | Instruction::LoadNewTarget { dst }
+        | Instruction::LoadThis { dst }
+        | Instruction::LoadArg { dst, .. }
+        | Instruction::ArgCount { dst }
+        | Instruction::RestArgs { dst, .. }
+        | Instruction::GeneratorCreate { dst, .. } => out.push(*dst),
+        Instruction::ReturnUndefined | Instruction::Jump { .. } | Instruction::TryPop => {}
+        Instruction::LoadReg { dst, slot }
+        | Instruction::Move { dst, src: slot }
+        | Instruction::Unary { dst, src: slot, .. }
+        | Instruction::GetProp {
+            dst, object: slot, ..
+        }
+        | Instruction::ToPropertyKey { dst, src: slot }
+        | Instruction::SuperElem { dst, key: slot }
+        | Instruction::ClassProto { dst, parent: slot }
+        | Instruction::OwnKeys { dst, source: slot }
+        | Instruction::IterValues { dst, source: slot }
+        | Instruction::CopyDataProperties { dst, source: slot }
+        | Instruction::GetIterator { dst, source: slot }
+        | Instruction::SuperCallRest { dst, rest: slot } => {
+            out.push(*dst);
+            out.push(*slot);
+        }
+        Instruction::StoreReg { slot, src }
+        | Instruction::InitReg { slot, src }
+        | Instruction::Binary {
+            dst: slot,
+            lhs: src,
+            ..
+        } => {
+            out.push(*slot);
+            out.push(*src);
+        }
+        Instruction::JumpIfFalse { condition, .. }
+        | Instruction::JumpIfTrue { condition, .. }
+        | Instruction::JumpIfNullish { condition, .. }
+        | Instruction::JumpIfUndefined { condition, .. } => out.push(*condition),
+        Instruction::Call { dst, function, args } => {
+            out.push(*dst);
+            out.push(*function);
+            out.extend(args.iter().copied());
+        }
+        Instruction::CallSpread { dst, function, args } => {
+            out.push(*dst);
+            out.push(*function);
+            out.push(*args);
+        }
+        Instruction::CallMethod {
+            dst,
+            function,
+            this,
+            args,
+        } => {
+            out.push(*dst);
+            out.push(*function);
+            out.push(*this);
+            out.extend(args.iter().copied());
+        }
+        Instruction::CallMethodSpread {
+            dst,
+            function,
+            this,
+            args,
+        } => {
+            out.push(*dst);
+            out.push(*function);
+            out.push(*this);
+            out.push(*args);
+        }
+        Instruction::Return { src }
+        | Instruction::Pop { src }
+        | Instruction::SetGlobal { src, .. }
+        | Instruction::InitGlobal { src, .. }
+        | Instruction::DefineGlobal { src, .. }
+        | Instruction::Throw { src }
+        | Instruction::SetUpvalue { src, .. }
+        | Instruction::SetSelf { src } => out.push(*src),
+        Instruction::SetProp { object, src, .. } | Instruction::DefineProp { object, src, .. } => {
+            out.push(*object);
+            out.push(*src);
+        }
+        Instruction::GetElem { dst, object, key } => {
+            out.push(*dst);
+            out.push(*object);
+            out.push(*key);
+        }
+        Instruction::SetElem {
+            object, key, src, ..
+        }
+        | Instruction::DefineElem { object, key, src } => {
+            out.push(*object);
+            out.push(*key);
+            out.push(*src);
+        }
+        Instruction::ToPropertyKey { dst, src } => {
+            out.push(*dst);
+            out.push(*src);
+        }
+        Instruction::ResetLexical { slots } => out.extend(slots.iter().copied()),
+        _ => {}
+    }
+}
+
+/// Detects the fused `add_take` shape for `BinaryOp::Add`:
+/// `LoadReg { dst: lhs, slot: S }` ... `Binary { dst, op: Add, lhs, rhs }`
+/// `StoreReg { slot: S, src: dst }`.
+///
+/// Every guard must hold: the immediately following instruction stores `dst`
+/// back into `S`; `S` is not a cell local; `dst`, `lhs`, `S`, `rhs` are all
+/// distinct; and within the 8 instructions preceding `pc` the nearest
+/// definition of `lhs` is `LoadReg { dst: lhs, slot: S }` with no intervening
+/// use or def of `S` or `lhs`. Returns `Some(S)` (the local slot index, which
+/// equals the frame register index) only when fusion is sound.
+fn add_take_fusion_slot(chunk: &Chunk, pc: usize, dst: u32, lhs: u32, rhs: u32) -> Option<u32> {
+    let Instruction::StoreReg { slot: s, src } = chunk.instructions.get(pc + 1)? else {
+        return None;
+    };
+    if *src != dst || dst == lhs || *s == dst || *s == lhs || *s == rhs || is_cell_local(chunk, *s)
+    {
+        return None;
+    }
+    let mut uses = Vec::new();
+    let mut defs = Vec::new();
+    let start = pc.saturating_sub(8);
+    for i in (start..pc).rev() {
+        let instruction = &chunk.instructions[i];
+        if let Instruction::LoadReg {
+            dst: loaded_dst,
+            slot: loaded_slot,
+        } = instruction
+            && *loaded_dst == lhs
+            && *loaded_slot == *s
+        {
+            return Some(*s);
+        }
+        fusion_uses_defs(instruction, &mut uses, &mut defs);
+        if uses.contains(s) || uses.contains(&lhs) || defs.contains(s) || defs.contains(&lhs) {
+            return None;
+        }
+    }
+    None
+}
+
 /// Lowers one `Native`-classified instruction at `pc`; returns `true` when the
 /// CLIF block is terminated (jump/branch/return).
 fn lower_native(
@@ -1399,10 +1662,24 @@ fn lower_native(
             let lhs_slot = ctx.slot(builder, *lhs);
             let rhs_slot = ctx.slot(builder, *rhs);
             let call = if matches!(op, BinaryOp::Add) {
-                builder.ins().call(
-                    ctx.refs.get("add"),
-                    &[ctx.registers_param, dst_slot, lhs_slot, rhs_slot],
-                )
+                if let Some(take_slot) = add_take_fusion_slot(chunk, pc, dst_register, *lhs, *rhs) {
+                    let take_slot_value = ctx.slot(builder, take_slot);
+                    builder.ins().call(
+                        ctx.refs.get("add_take"),
+                        &[
+                            ctx.registers_param,
+                            dst_slot,
+                            lhs_slot,
+                            rhs_slot,
+                            take_slot_value,
+                        ],
+                    )
+                } else {
+                    builder.ins().call(
+                        ctx.refs.get("add"),
+                        &[ctx.registers_param, dst_slot, lhs_slot, rhs_slot],
+                    )
+                }
             } else {
                 let op_code = iconst_i32(builder, *op as u8 as i32);
                 builder.ins().call(

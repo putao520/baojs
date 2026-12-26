@@ -2349,6 +2349,82 @@ pub unsafe extern "C" fn jit_helper_add(
     HelperStatus::Ok as i32
 }
 
+/// Fused `+` with slot take (stage C2 G2, `s = s + lit` shape): the compiler
+/// proves that register `take_slot` holds the same value as the `lhs`
+/// register (a `LoadReg` clone) and that `take_slot` is overwritten by the
+/// immediately following `StoreReg`. The helper takes the owned value out of
+/// `take_slot`, drops the duplicate clone at `lhs_slot` (bringing the Rc
+/// strong count down so a unique-owner Flat buffer appends in place),
+/// computes plain `+` semantics, and writes the result to `dst`. Any operand
+/// combination outside {(String,String),(Number,Number)} restores the exact
+/// pre-call register state and deopts (`-1`) so the interpreter re-executes
+/// with plain semantics.
+///
+/// # Safety
+/// Same as [`jit_helper_add`]; all indices must be in-bounds register slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jit_helper_add_take(
+    registers: *mut Value,
+    dst: usize,
+    lhs_slot: usize,
+    rhs_slot: usize,
+    take_slot: usize,
+) -> i32 {
+    // Defensive guard: the compiler never emits an aliasing shape; fail closed
+    // if one appears.
+    if registers.is_null() || take_slot == dst || take_slot == lhs_slot || take_slot == rhs_slot {
+        return HelperStatus::Deopt as i32;
+    }
+    // SAFETY: all indices address in-bounds register slots per the ABI
+    // contract (`registers` points to the caller's register array).
+    unsafe {
+        // Take the owned value out of `take_slot` (external root while local).
+        let taken = std::mem::replace(&mut *registers.add(take_slot), Value::Undefined);
+        // Drop the duplicate `LoadReg` clone at `lhs_slot` so the Rc strong
+        // count falls to one before `append_owned` inspects it.
+        let lhs_dup = std::mem::replace(&mut *registers.add(lhs_slot), Value::Undefined);
+        drop(lhs_dup);
+        // Classify the pair without consuming `taken` first; on a mismatch the
+        // pre-call state is restored (exact) and the helper deopts.
+        let pair = match (&taken, unsafe { &*registers.add(rhs_slot) }) {
+            (Value::String(_), Value::String(_)) => 0u8,
+            (Value::Number(_), Value::Number(_)) => 1u8,
+            _ => u8::MAX,
+        };
+        let result = match (pair, taken) {
+            (0, Value::String(a)) => {
+                if let Value::String(b) = (unsafe { &*registers.add(rhs_slot) }) {
+                    Value::String(a.append_owned(b))
+                } else {
+                    // Discriminant cannot change in single-threaded execution;
+                    // fail closed by restoring the pre-call state.
+                    slot_write(registers, lhs_slot, Value::String(a.clone()));
+                    slot_write(registers, take_slot, Value::String(a));
+                    return HelperStatus::Deopt as i32;
+                }
+            }
+            (1, Value::Number(a)) => {
+                if let Value::Number(b) = (unsafe { &*registers.add(rhs_slot) }) {
+                    Value::Number(a + b)
+                } else {
+                    slot_write(registers, lhs_slot, Value::Number(a));
+                    slot_write(registers, take_slot, Value::Number(a));
+                    return HelperStatus::Deopt as i32;
+                }
+            }
+            (_, other) => {
+                // Non-consumed `taken` is moved here on the mismatch path;
+                // restore the pre-call state and deopt.
+                slot_write(registers, lhs_slot, other.clone());
+                slot_write(registers, take_slot, other);
+                return HelperStatus::Deopt as i32;
+            }
+        };
+        slot_write(registers, dst, result);
+    }
+    HelperStatus::Ok as i32
+}
+
 /// Computes a binary operator over two slot values without side effects.
 /// Returns `None` when the operand pair is outside the fast path.
 fn binary_fast_result(op: BinaryOp, left: &Value, right: &Value) -> Option<Value> {
