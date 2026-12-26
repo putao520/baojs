@@ -44,6 +44,25 @@
 | 测量形态 | 用例源码被包进函数内循环，变量是局部寄存器 | `crates/harness/src/main.rs:1478-1482` |
 | 全局写 | `SetGlobal` 落入 `cfg.rs:297` 的 `StepAction::Deopt` | `crates/interpreter/src/jit/cfg.rs:293-297` |
 
+## 7. 第二批抓取（2026-12-26，用户授权「全部优化都抓取到 KB」后）
+
+| 主题 | 事实（原文摘录） | 出处 |
+|---|---|---|
+| 寄存器字节码 | Ignition「is a register machine, with each bytecode specifying its inputs and outputs as explicit register operands」；「A special accumulator register is an implicit input and output register for many bytecodes」；字节码体积「between 50% to 25% the size of the equivalent baseline machine code」 | https://v8.dev/blog/ignition-interpreter |
+| 优化编译器 IR | 「TurboFan is one of V8's optimizing compilers leveraging a concept called 'Sea of Nodes'」（该页只有概览，无流水线细节） | https://v8.dev/docs/turbofan |
+| 四层分层与 OSR | WebKit：LLInt、Baseline（「6 calls or 100 statement executions」后进入）、DFG（「66 calls or 1,000 executions」）；FTL「exists primarily in the form of an alternate backend for the DFG」；「No function will be compiled by the FTL unless it has already been compiled by the DFG」；「Any function that runs for more than approximately 10 milliseconds on modern hardware will get compiled by the FTL」；长循环「compiles a separate FTLForOSREntry version whose entrypoint is the loop preheader」 | https://www.webkit.org/blog/3362/introducing-the-new-webkit-ftl-jit/ |
+| 内联/去虚化 | 同上文：「Polyvariant devirtualization is a 38% speed-up on this benchmark」；多态内联「leading to a 18% speed-up」；类型化数组初始化循环「runs 10× faster in the FTL than in the DFG」 | 同上 |
+| 并发编译 | 同上文：「we launch multiple FTL compiler threads」；优化编译与 GC 可并发 | 同上 |
+| 字符串表示 | 抓取 `https://v8.dev/blog/strings` 返回 404，本主题未覆盖 | — |
+
+仍未覆盖：NaN-boxing/值表示、内联缓存学术来源、逃逸分析、去优化细节（V8「Deoptimization in V8」一文未抓取）。
+
+## 8. 用户授权（2026-12-26，verbatim）
+
+「全部优化都抓取到KB,然后按SOP优化到我们自己项目里的实现,授权你有全部重构和全量架构调整的权利」
+
+据此，此前暂缓的 4.1b（Rc→GcHandle / Value 表示迁移）解除暂缓；后续波次可按本 KB 调整 baojs 的 Value 表示、分层与帧布局。
+
 ## 5. 未核实的主题（本 KB 不覆盖）
 
 - JavaScriptCore 的 DFG/FTL 设计：本轮未抓取。
