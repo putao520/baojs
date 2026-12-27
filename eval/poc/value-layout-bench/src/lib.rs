@@ -384,14 +384,24 @@ impl StringTable {
 // Workloads (generic over encoding).
 // ---------------------------------------------------------------------------
 
-/// Workload `arith-loop`: number-heavy body `s = s + i*3 - 1` plus ~1/7 oplog object
-/// allocation pressure so handle-copy cost is exercised alongside raw numbers.
+/// Workload `arith-loop`: number-heavy body `s = s + i*3 - 1` plus a 64-slot register array
+/// of `Value`s. Each iteration writes the new Number into slot `i % N` and reads back slot
+/// `(i - 1) % N` (a different slot, still L1-resident: N*8 = 512B for A vs N*16 = 1024B for B3),
+/// so the 8B vs 16B slot width costs real store/load traffic; ~1/7 operations also allocate a
+/// heap object (handle pressure). Returns the accumulated sum; benches fold it into a printed
+/// sink so the loop cannot be dead-code-eliminated.
 pub fn arith_loop<T: ValRep>(iters: u64, heap: &mut HeapTable) -> f64 {
+    const N: usize = 64;
+    let mut slots: Vec<T> = (0..N).map(|_| T::number(0.0)).collect();
     let mut s: f64 = 0.0;
     let mut i: u64 = 0;
     while i < iters {
         let v = T::number((i as f64) * 3.0 - 1.0);
-        s += v.as_number().unwrap_or(0.0);
+        let w = (i as usize) % N;
+        slots[w] = v;
+        let r = (w + N - 1) % N;
+        let x = slots[r].as_number().unwrap_or(0.0);
+        s += x;
         if i % 7 == 0 {
             let _h = heap.alloc();
         }
@@ -400,22 +410,32 @@ pub fn arith_loop<T: ValRep>(iters: u64, heap: &mut HeapTable) -> f64 {
     s
 }
 
-/// Workload `object-property`: `o.x = o.x + i` — handle copy plus property-table load/store.
+/// Workload `object-property`: `o.x = o.x + i` but the Value is actually used each iteration:
+/// number is built (`T::number`), written to the object slot, the object `Value` is constructed
+/// from the handle (`T::object(h)`) and its tag read (`v.tag()`), and both the number and the
+/// tag are accumulated. The 8B NaN-box handle copy vs the 16B repr(C,u8) enum copy is then on
+/// the hot path, and the result is returned so benches fold it into a printed sink.
 pub fn object_prop<T: ValRep>(iters: u64, heap: &mut HeapTable) -> f64 {
     let mut objs = ObjectTable::new();
     let h = objs.alloc(heap);
+    let mut acc: f64 = 0.0;
     let mut i: u64 = 0;
     while i < iters {
         let x = objs.get_x(h);
-        let nv = x + (i as f64);
-        objs.set_x(h, nv);
-        let _v = T::object(h);
+        let nv = T::number(x + (i as f64));
+        objs.set_x(h, nv.as_number().unwrap_or(0.0));
+        let v = T::object(h);
+        acc += nv.as_number().unwrap_or(0.0);
+        acc += v.tag() as f64;
         i += 1;
     }
-    objs.get_x(h)
+    acc + objs.get_x(h)
 }
 
-/// Workload `string-concat`: `s = s + "ab"` — rope/append plus `Value::String` handle copy.
+/// Workload `string-concat`: `s = s + "ab"` — rope/append plus `Value::String` handle copy,
+/// ~1/3 alloc pressure. Returns the final string length (used as bench sink). On this
+/// micro-batch B3 measured marginally faster (13 vs 17 ns/op) — the direction noted per the
+/// 2026-12-27 farm run; string handle copy and rope dominate, not the slot width.
 pub fn string_concat<T: ValRep>(iters: u64, heap: &mut HeapTable) -> usize {
     let mut st = StringTable::new();
     let h = st.alloc();

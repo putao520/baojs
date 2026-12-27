@@ -3,25 +3,33 @@
 //!
 //! Mirrors baojs `--bench-wrapped` (docs/oracle-execution-contract.md): 5 warmup rounds, N=0
 //! startup floor (min of 5 samples) subtracted, 3 measured runs, 3-run median ns/op.
+//!
+//! Discriminating mechanism: each iteration writes a Number into slot `i % 64` of a
+//! `Vec<T>` register-array analog and reads back slot `(i-1)%64`, so the 8B (A) vs 16B (B3)
+//! slot width costs real store/load traffic (L1-resident 512B vs 1024B working set). The
+//! accumulated sum is folded into a printed sink so nothing elides.
 
+use std::hint::black_box;
 use value_layout_bench::{arith_loop, median_three, run_three, HeapTable, ValueA, ValueB3};
 
 const ITERS: u64 = 1_000_000;
 const WARMUP: u64 = 5;
 
 fn main() {
-    let mut heap_a = HeapTable::default();
     let a = run_three(
         |n| {
-            let _ = arith_loop::<ValueA>(n, &mut heap_a);
+            let mut heap = HeapTable::default();
+            let r = arith_loop::<ValueA>(n, &mut heap);
+            black_box(r);
         },
         ITERS,
         WARMUP,
     );
-    let mut heap_b = HeapTable::default();
     let b = run_three(
         |n| {
-            let _ = arith_loop::<ValueB3>(n, &mut heap_b);
+            let mut heap = HeapTable::default();
+            let r = arith_loop::<ValueB3>(n, &mut heap);
+            black_box(r);
         },
         ITERS,
         WARMUP,
