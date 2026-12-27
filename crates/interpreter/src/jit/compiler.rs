@@ -1438,6 +1438,145 @@ fn finish_fallible_at(
     builder.switch_to_block(ok_block);
 }
 
+/// @trace REQ-BAOJS-042 D2a W2.1-lite: inline Number-slot `GetProp` fast path.
+///
+/// Emits the IC-hit guard chain straight into CLIF: IC entry (shape_id != 0,
+/// offset != u32::MAX) -> object slot tag == TAG_OBJECT -> RefCell borrow flag
+/// == 0 -> Shape.id == cached shape_id -> global shape epoch == cached epoch ->
+/// offset < slots.len() -> slot tag == TAG_NUMBER. Each failed check branches
+/// to `miss_block` (the caller runs the ordinary `get_prop_ic` helper there).
+/// On hit the f64 payload is loaded from slots[offset], written to dst's SSA
+/// var and stored (tag + f64) directly into the dst frame slot, then jumps
+/// to `done_block`. All offsets come from the runtime-measured JitObjectLayout.
+fn emit_inline_getprop_guard(
+    builder: &mut FunctionBuilder<'_>,
+    ctx: &Ctx<'_>,
+    dst: u32,
+    object_slot: Value,
+    ic_ptr: Value,
+    miss_block: Block,
+    done_block: Block,
+) {
+    let layout = ctx.obj_layout;
+    let ptr_t = ctx.pointer_type;
+    let trusted = MemFlags::trusted();
+    let zero32 = iconst_i32(builder, 0);
+    let minus_one = iconst_i32(builder, -1);
+    let zero_ptr = builder.ins().iconst(ptr_t, 0);
+    let value_size_v = builder.ins().iconst(ptr_t, layout.value_size as i64);
+    let tag_off_v = builder.ins().iconst(ptr_t, layout.tag_off as i64);
+    let payload_off_v = builder.ins().iconst(ptr_t, layout.payload_off as i64);
+    let tag_object_v = iconst_i32(builder, layout.tag_object as i32);
+    let tag_number_v = iconst_i32(builder, layout.tag_number as i32);
+
+    // IC entry (#[repr(C)] epoch@0, shape_id@4, offset@8).
+    let ic_epoch = builder.ins().load(types::I32, trusted, ic_ptr, 0);
+    let four_v = builder.ins().iconst(ptr_t, 4);
+    let ic_shape_addr = builder.ins().iadd(ic_ptr, four_v);
+    let ic_shape = builder.ins().load(types::I32, trusted, ic_shape_addr, 0);
+    let eight_v = builder.ins().iconst(ptr_t, 8);
+    let ic_offset_addr = builder.ins().iadd(ic_ptr, eight_v);
+    let ic_offset = builder.ins().load(types::I32, trusted, ic_offset_addr, 0);
+
+    // Guard 1: shape_id != 0.
+    let c1 = builder.ins().icmp(IntCC::NotEqual, ic_shape, zero32);
+    let ok1 = builder.create_block();
+    builder.ins().brif(c1, ok1, &[], miss_block, &[]);
+    builder.switch_to_block(ok1);
+    // Guard 2: offset != u32::MAX.
+    let c2 = builder.ins().icmp(IntCC::NotEqual, ic_offset, minus_one);
+    let ok2 = builder.create_block();
+    builder.ins().brif(c2, ok2, &[], miss_block, &[]);
+    builder.switch_to_block(ok2);
+    // Guard 3: object slot tag == TAG_OBJECT.
+    let obj_byte = builder.ins().imul(object_slot, value_size_v);
+    let obj_base = builder.ins().iadd(ctx.registers_param, obj_byte);
+    let obj_tag_addr = builder.ins().iadd(obj_base, tag_off_v);
+    let obj_tag_i8 = builder.ins().load(types::I8, trusted, obj_tag_addr, 0);
+    let obj_tag = builder.ins().uextend(types::I32, obj_tag_i8);
+    let c3 = builder.ins().icmp(IntCC::Equal, obj_tag, tag_object_v);
+    let ok3 = builder.create_block();
+    builder.ins().brif(c3, ok3, &[], miss_block, &[]);
+    builder.switch_to_block(ok3);
+    // Guard 4: RefCell borrow flag == 0.
+    let obj_payload_addr = builder.ins().iadd(obj_base, payload_off_v);
+    let payload = builder.ins().load(ptr_t, trusted, obj_payload_addr, 0);
+    let rcbox_off_v = builder.ins().iconst(ptr_t, layout.rcbox_value_off as i64);
+    let refcell = builder.ins().iadd(payload, rcbox_off_v);
+    let borrow_off_v = builder
+        .ins()
+        .iconst(ptr_t, layout.refcell_borrow_off as i64);
+    let borrow_addr = builder.ins().iadd(refcell, borrow_off_v);
+    let borrow = builder.ins().load(ptr_t, trusted, borrow_addr, 0);
+    let c4 = builder.ins().icmp(IntCC::Equal, borrow, zero_ptr);
+    let ok4 = builder.create_block();
+    builder.ins().brif(c4, ok4, &[], miss_block, &[]);
+    builder.switch_to_block(ok4);
+    // Guard 5: Shape.id == ic.shape_id.
+    let refcell_value_off_v = builder.ins().iconst(ptr_t, layout.refcell_value_off as i64);
+    let obj_data = builder.ins().iadd(refcell, refcell_value_off_v);
+    let shape_field_off_v = builder.ins().iconst(ptr_t, layout.shape_field_off as i64);
+    let shape_field_addr = builder.ins().iadd(obj_data, shape_field_off_v);
+    let shape_ptr = builder.ins().load(ptr_t, trusted, shape_field_addr, 0);
+    let shape_rcbox_off_v = builder
+        .ins()
+        .iconst(ptr_t, layout.shape_rcbox_value_off as i64);
+    let shape_data = builder.ins().iadd(shape_ptr, shape_rcbox_off_v);
+    let shape_id_off_v = builder.ins().iconst(ptr_t, layout.shape_id_off as i64);
+    let shape_id_addr = builder.ins().iadd(shape_data, shape_id_off_v);
+    let shape_id = builder.ins().load(types::I32, trusted, shape_id_addr, 0);
+    let c5 = builder.ins().icmp(IntCC::Equal, shape_id, ic_shape);
+    let ok5 = builder.create_block();
+    builder.ins().brif(c5, ok5, &[], miss_block, &[]);
+    builder.switch_to_block(ok5);
+    // Guard 6: global epoch == ic.epoch.
+    let epoch_addr = builder.ins().iconst(ptr_t, layout.epoch_addr as i64);
+    let epoch = builder.ins().load(types::I32, trusted, epoch_addr, 0);
+    let c6 = builder.ins().icmp(IntCC::Equal, epoch, ic_epoch);
+    let ok6 = builder.create_block();
+    builder.ins().brif(c6, ok6, &[], miss_block, &[]);
+    builder.switch_to_block(ok6);
+    // Guard 7: offset < slots.len().
+    let slots_field_off_v = builder.ins().iconst(ptr_t, layout.slots_field_off as i64);
+    let slots_vec = builder.ins().iadd(obj_data, slots_field_off_v);
+    let vec_ptr_off_v = builder.ins().iconst(ptr_t, layout.vec_ptr_off as i64);
+    let slots_ptr_addr = builder.ins().iadd(slots_vec, vec_ptr_off_v);
+    let slots_ptr = builder.ins().load(ptr_t, trusted, slots_ptr_addr, 0);
+    let vec_len_off_v = builder.ins().iconst(ptr_t, layout.vec_len_off as i64);
+    let len_addr = builder.ins().iadd(slots_vec, vec_len_off_v);
+    let slots_len = builder.ins().load(ptr_t, trusted, len_addr, 0);
+    let offset_wide = builder.ins().uextend(ptr_t, ic_offset);
+    let c7 = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, offset_wide, slots_len);
+    let ok7 = builder.create_block();
+    builder.ins().brif(c7, ok7, &[], miss_block, &[]);
+    builder.switch_to_block(ok7);
+    // Guard 8: slot tag == TAG_NUMBER.
+    let slot_byte = builder.ins().imul(offset_wide, value_size_v);
+    let slot_addr = builder.ins().iadd(slots_ptr, slot_byte);
+    let slot_tag_addr = builder.ins().iadd(slot_addr, tag_off_v);
+    let slot_tag_i8 = builder.ins().load(types::I8, trusted, slot_tag_addr, 0);
+    let slot_tag = builder.ins().uextend(types::I32, slot_tag_i8);
+    let c8 = builder.ins().icmp(IntCC::Equal, slot_tag, tag_number_v);
+    let hit_block = builder.create_block();
+    builder.ins().brif(c8, hit_block, &[], miss_block, &[]);
+    builder.switch_to_block(hit_block);
+    // HIT: f64 from slots[offset] -> dst var + dst frame slot (tag + f64).
+    let payload_src = builder.ins().iadd(slot_addr, payload_off_v);
+    let value = builder.ins().load(types::F64, trusted, payload_src, 0);
+    builder.def_var(ctx.vars[dst as usize], value);
+    let dst_idx = ctx.slot(builder, dst);
+    let dst_byte = builder.ins().imul(dst_idx, value_size_v);
+    let dst_base = builder.ins().iadd(ctx.registers_param, dst_byte);
+    let dst_tag_addr = builder.ins().iadd(dst_base, tag_off_v);
+    let tag_i8 = builder.ins().ireduce(types::I8, tag_number_v);
+    builder.ins().store(trusted, tag_i8, dst_tag_addr, 0);
+    let dst_payload_addr = builder.ins().iadd(dst_base, payload_off_v);
+    builder.ins().store(trusted, value, dst_payload_addr, 0);
+    builder.ins().jump(done_block, &[]);
+}
+
 /// Emits the deferred `slot_copy` repairs for an elided `LoadReg` (C3-W2a A).
 /// Called AFTER [`emit_flush`] so a non-slot-resident source slot already holds
 /// its freshly flushed authoritative value.
@@ -2320,6 +2459,18 @@ fn lower_native(
             ctx.ic_next.set(site + 1);
             let ic_addr = ctx.ic_base + site * std::mem::size_of::<std::cell::Cell<IcEntry>>();
             let ic_ptr = builder.ins().iconst(pointer_type, ic_addr as i64);
+            let miss_block = builder.create_block();
+            let done_block = builder.create_block();
+            emit_inline_getprop_guard(
+                builder,
+                ctx,
+                *dst,
+                object_slot,
+                ic_ptr,
+                miss_block,
+                done_block,
+            );
+            builder.switch_to_block(miss_block);
             let call = builder.ins().call(
                 ctx.refs.get("get_prop_ic"),
                 &[
@@ -2333,6 +2484,8 @@ fn lower_native(
                 ],
             );
             finish_fallible(builder, ctx, pc, call);
+            builder.ins().jump(done_block, &[]);
+            builder.switch_to_block(done_block);
             Ok(false)
         }
         Instruction::SetProp { object, name, src } => {
