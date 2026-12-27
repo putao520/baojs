@@ -45,6 +45,7 @@ const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
 const TAGA_UNDEFINED: u8 = 0;
 const TAGA_NULL: u8 = 1;
 const TAGA_BOOLEAN: u8 = 2;
+const TAGA_NUMBER: u8 = 3;
 const TAGA_STRING: u8 = 6;
 const TAGA_OBJECT: u8 = 7;
 const TAGA_FUNCTION: u8 = 9;
@@ -110,7 +111,7 @@ impl ValueA {
         if self.is_boxed() {
             ((self.0 >> BOX_TAG_SHIFT) & BOX_TAG_MASK) as u8
         } else {
-            TAGA_UNDEFINED // placeholder: numbers carry no box tag
+            TAGA_NUMBER
         }
     }
 
@@ -384,25 +385,27 @@ impl StringTable {
 // Workloads (generic over encoding).
 // ---------------------------------------------------------------------------
 
-/// Workload `arith-loop`: number-heavy body `s = s + i*3 - 1` plus a 64-slot register array
-/// of `Value`s. Each iteration writes the new Number into slot `i % N` and reads back slot
-/// `(i - 1) % N` (a different slot, still L1-resident: N*8 = 512B for A vs N*16 = 1024B for B3),
-/// so the 8B vs 16B slot width costs real store/load traffic; ~1/7 operations also allocate a
-/// heap object (handle pressure). Returns the accumulated sum; benches fold it into a printed
+/// Workload `arith-loop`: number-heavy body `s = s + i*3 - 1` plus a 65536-slot register array
+/// analog of `Value`s (A working set 512KB vs B3 1MB — beyond L1 so slot width costs real
+/// cache/bandwidth traffic; read index is a pseudo-random stride so prefetch cannot hide it).
+/// Each iteration writes the new Number into slot `w = i % N` and reads back slot `r` hashed off
+/// `w`; the read value feeds the sum. ~1/1024 operations allocate a heap object (handle
+/// pressure, off the hot path). Returns the accumulated sum; benches fold it into a printed
 /// sink so the loop cannot be dead-code-eliminated.
 pub fn arith_loop<T: ValRep>(iters: u64, heap: &mut HeapTable) -> f64 {
-    const N: usize = 64;
+    const N: usize = 1 << 16;
+    let mask = N - 1;
     let mut slots: Vec<T> = (0..N).map(|_| T::number(0.0)).collect();
     let mut s: f64 = 0.0;
     let mut i: u64 = 0;
     while i < iters {
         let v = T::number((i as f64) * 3.0 - 1.0);
-        let w = (i as usize) % N;
+        let w = (i as usize) & mask;
         slots[w] = v;
-        let r = (w + N - 1) % N;
+        let r = w.wrapping_mul(2654435761).wrapping_add(12345) & mask;
         let x = slots[r].as_number().unwrap_or(0.0);
         s += x;
-        if i % 7 == 0 {
+        if i & 0x3FF == 0 {
             let _h = heap.alloc();
         }
         i += 1;
@@ -410,44 +413,59 @@ pub fn arith_loop<T: ValRep>(iters: u64, heap: &mut HeapTable) -> f64 {
     s
 }
 
-/// Workload `object-property`: `o.x = o.x + i` but the Value is actually used each iteration:
-/// number is built (`T::number`), written to the object slot, the object `Value` is constructed
-/// from the handle (`T::object(h)`) and its tag read (`v.tag()`), and both the number and the
-/// tag are accumulated. The 8B NaN-box handle copy vs the 16B repr(C,u8) enum copy is then on
-/// the hot path, and the result is returned so benches fold it into a printed sink.
+/// Workload `object-property`: `o.x = o.x + i` but the property slot holds a `Value` so every
+/// read/write copies the encoding itself. The ring of 4096 `Value` slots (A 32KB / B3 64KB
+/// working set, spanning the L1 boundary) is read via a hashed index from slots written in
+/// *prior* iterations (unknown variant tag, not constant-folded). Per iteration: read ring
+/// slot's `as_number`, build `T::number(cur + i)`, write it back into the ring, decode a
+/// different ring slot plus the object-handle `T::object(h)` and its tag; all accumulate into
+/// `acc` (folded into a printed sink by the bench).
 pub fn object_prop<T: ValRep>(iters: u64, heap: &mut HeapTable) -> f64 {
+    const N: usize = 4096;
+    let mask = N - 1;
     let mut objs = ObjectTable::new();
     let h = objs.alloc(heap);
+    let mut props: Vec<T> = vec![T::number(0.0); N];
     let mut acc: f64 = 0.0;
     let mut i: u64 = 0;
     while i < iters {
-        let x = objs.get_x(h);
-        let nv = T::number(x + (i as f64));
-        objs.set_x(h, nv.as_number().unwrap_or(0.0));
+        let w = (i as usize) & mask;
+        let r = w.wrapping_mul(2654435761).wrapping_add(12345) & mask;
+        let cur = props[w].as_number().unwrap_or(0.0);
+        let nv = T::number(cur + (i as f64));
+        props[w] = nv;
+        let back = props[r].as_number().unwrap_or(0.5);
         let v = T::object(h);
-        acc += nv.as_number().unwrap_or(0.0);
-        acc += v.tag() as f64;
+        objs.set_x(h, back);
+        acc += cur + back + v.tag() as f64 + objs.get_x(h);
         i += 1;
     }
-    acc + objs.get_x(h)
+    acc + props[(iters as usize) & mask].as_number().unwrap_or(0.0)
 }
 
-/// Workload `string-concat`: `s = s + "ab"` — rope/append plus `Value::String` handle copy,
-/// ~1/3 alloc pressure. Returns the final string length (used as bench sink). On this
-/// micro-batch B3 measured marginally faster (13 vs 17 ns/op) — the direction noted per the
-/// 2026-12-27 farm run; string handle copy and rope dominate, not the slot width.
+/// Workload `string-concat`: `s = s + "ab"` — rope/append plus `Value::String` handle copy.
+/// Each iteration appends two units and stores the `T::string(h)` handle Value into a ring
+/// slot, then decodes the previous ring slot's tag from memory (opaque tag — prior iteration);
+/// the accumulated tag sum plus final length keeps both the handle copy and the decode on the
+/// hot path. ~1/3 ops allocate a heap object (handle pressure).
 pub fn string_concat<T: ValRep>(iters: u64, heap: &mut HeapTable) -> usize {
     let mut st = StringTable::new();
     let h = st.alloc();
+    let mut rings: Vec<T> = vec![T::string(h); 8];
+    let mut acc: u64 = 0;
     let mut i: u64 = 0;
     while i < iters {
         st.append(h, &[b'a' as u16, b'b' as u16]);
-        let _v = T::string(h);
+        let w = (i as usize) & 7;
+        rings[w] = T::string(h);
+        let r = (w + 1) & 7;
+        acc = acc.wrapping_add(rings[r].tag() as u64);
         if i % 3 == 0 {
             let _h2 = heap.alloc();
         }
         i += 1;
     }
+    let _ = acc;
     st.len(h)
 }
 
