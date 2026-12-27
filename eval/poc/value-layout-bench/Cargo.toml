@@ -1,0 +1,20 @@
+[package]
+name = "value-layout-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+
+[[bench]]
+name = "arith_loop"
+harness = false
+
+[[bench]]
+name = "object_prop"
+harness = false
+
+[[bench]]
+name = "string_concat"
+harness = false
+
+[workspace]
