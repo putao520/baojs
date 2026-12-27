@@ -13,6 +13,7 @@ REQ 锚：REQ-BAOJS-042（groundedIn → PRD-REQ-BAOJS-019）。授权：用户 
     - A（LoadReg slot forwarding）：单用 LoadReg 的只读消费者（同块、8 指令内、非块首、R 单 def 单 use 全 chunk）跳过 `slot_copy` FFI，消费者直接读 S 的 SSA var；deopt resume 点 `p+1..=consumer` 经 `emit_deopt_repairs` 补 `slot_copy` 修复；`add_take` fusion 命中者不被 forwarding（fused 判定只用 raw 寄存器）。
     - B（Number ToPropertyKey elision）：`ToPropertyKey{src:S Number}` 紧邻 `GetElem`/`SetElem`（key==K）时 elide，消费者直接用 S 的 f64 走 `array_read_number`/`array_write_number`；消费调用 `finish_fallible_at(..., Some(t_k))` 使 deopt resume 回 ToPropertyKey pc 让解释器重新 materialise K；中间指令必须 infallible（`instruction_infallible`）。
     - farm 验证：`cargo check -p baojs-interpreter --features jit` RC=0，`jit_differential` **48 passed / 0 failed**，`rustfmt --edition 2024 --check` RC=0。bench 三轮中位数待 5.1；2.1 完整 CLIF shape-guard 内联与 2.2 尚未做。
+  - **2026-12-27 D2a W2.1-lite GetProp 内联守卫链落地（commit `7c89945`，farm 验证）**：`emit_inline_getprop_guard` 在 CLIF 内发射 8 段守卫链（IC shape_id!=0 / offset!=u32::MAX / object tag==TAG_OBJECT / RefCell borrow==0 / Shape.id==ic.shape_id / epoch==ic.epoch / offset<slots.len / slot tag==TAG_NUMBER）；命中直读 `slots[offset]` f64 → def_var(dst) + 直接写 dst 槽 tag+f64（不经 set_register FFI）；任一守卫失败落 miss_block 走原 `get_prop_ic` 全路径。偏移全部来自运行时测得的 `JitObjectLayout`。SetProp 保持走 `set_prop_ic` helper（内联写不安全：defineProperty(writable:false) 不 bump epoch）。farm `cargo check` RC=0（0 errors）、`jit_differential` 48 passed、`rustfmt --check` RC=0。
 - [ ] 2.2 数组 packed-double/general 两种表示 + GetElem/SetElem 内联。验收：差分（hole/越界/非数字元素）全绿；array-index 中位数提升。
 
 ## 3. W3 — 基线层
