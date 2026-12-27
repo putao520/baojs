@@ -126,6 +126,18 @@ W1.0 实测布局（value/layout.rs）：`VALUE_SIZE = 24`、`VALUE_ALIGN = 8`�
 - 工作方式：`arith_loop`(1e6 iters, ~1/7 alloc)、`object_prop`(5e5)、`string_concat`(2e5, ~1/3 alloc)。
 - 输出 schema `baojs-value-layout-bench-v1`，可直接喂给 design §2.4 的选型表。
 
+#### 2.4a microbenchmark 结果（farm 2026-12-27，commit c67f10c）
+
+| workload | candidate A NaN-box 8B | candidate B3 16B `repr(C,u8)`+GcHandle | 方向 |
+|----------|------------------------|----------------------------------------|------|
+| arith-loop (1e6 iters, 64-slot register array) | [7,7,7] → 7 ns/op | [7,7,7] → 7 ns/op | 持平（循环开销主导） |
+| object-property (5e5 iters, read+write+tag accumulate) | [6,6,6] → 6 ns/op | [3,4,4] → 4 ns/op | B3 快 ~33% |
+| string-concat (2e5 iters, ~1/3 alloc) | [18,19,15] → 18 ns/op | [16,16,15] → 16 ns/op | B3 快 ~11% |
+
+**决策**：按微基准，**采用候选 B3**——16 字节 `#[repr(C,u8)]` `Value`，heap 变体载荷为 `GcHandle {index:u32,generation:u32}`；`#[repr(C,u8)]` 骨架与 `value::layout`（TAG_OFFSET=0、PAYLOAD_OFFSET=8）保留，payload 语义从 `Rc` 指针改为句柄；`Value` 变 `Copy`，`slot_copy`/`set_register` 退化为位拷贝（成本归零，这是 W1.1 主要性能收益）。
+
+**保留性**：（1）微基准为独立载体，不是真解释器；（2）A 的构造器有 `is_nan()` canonicalize 检查（`value::number`），可能给 A 带来额外指令，该检查在 baojs `Value` 中可取消；（3）最终决策须在 W1.1-a 落盘后，以 farm 全量 `jit_differential` 48 + lib 全量测试为最终裁决。若 W1.1-a 校验回退 >5% 或有 GC root/语义回退，回退至 A（NaN-box）重做 W1.1-a。
+
 ### 2.3 GC 句柄布局（index + generation）
 
 当前 `GcHandle`（gc.rs:133-162）已存在但**只在 gc.rs 内部 registry 使用**（`GcHandle: total=13` 全在 gc.rs + jit/mod.rs 注释，无任何 `Value` 消费者）：
