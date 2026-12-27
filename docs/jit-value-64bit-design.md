@@ -117,6 +117,15 @@ W1.0 实测布局（value/layout.rs）：`VALUE_SIZE = 24`、`VALUE_ALIGN = 8`�
 
 **评估**：若 W1.1 最终选「句柄索引+代」，**方案 B3（16 字节 repr(C,u8) + GcHandle payload）**可以复用现有 `#[repr(C, u8)]` 骨架与 `value::layout` 基础设施（TAG_OFFSET=0、PAYLOAD_OFFSET=8 保留，只是 payload 语义从「Rc 指针」变成「index+generation」）；若要求 8 字节密度和纯 f64 无装箱，只有 **方案 A（NaN-boxing）** 成立。
 
+### 2.4a microbenchmark 载体（已落盘，E9 2026-12-27）
+
+`eval/poc/value-layout-bench/`（standalone crate，mirroring `bao/eval/poc/*` convention；零依赖 baojs interpreter crate，`[workspace]` 独立）：
+- `src/lib.rs`：`GcHandle{index:u32,generation:u32}`；Candidate A `ValueA(u64)` NaN-box（prefix bits 63..52=0xFFF，4-bit tag bits 48..51，payload 48B = index u32 + generation u16）；Candidate B3 `ValueB3` 16B `#[repr(C,u8)]` enum（payload 16B：GcHandle）；`ValRep` trait + 3 workloads + measurement（N=0 floor min-of-5、warmup 5、3-run median）。
+- `benches/{arith_loop,object_prop,string_concat}.rs`（harness=false）：各自 3-run median ns/op + per-run JSON 行，印出 A/B3 两个候选。
+- `cargo bench --manifest-path eval/poc/value-layout-bench/Cargo.toml`（由 farm 执行；E 不禁 cargo 本机也禁止）。
+- 工作方式：`arith_loop`(1e6 iters, ~1/7 alloc)、`object_prop`(5e5)、`string_concat`(2e5, ~1/3 alloc)。
+- 输出 schema `baojs-value-layout-bench-v1`，可直接喂给 design §2.4 的选型表。
+
 ### 2.3 GC 句柄布局（index + generation）
 
 当前 `GcHandle`（gc.rs:133-162）已存在但**只在 gc.rs 内部 registry 使用**（`GcHandle: total=13` 全在 gc.rs + jit/mod.rs 注释，无任何 `Value` 消费者）：
@@ -299,3 +308,125 @@ pub struct GcHandle { index: u32, generation: u32 }   // 8 字节
 
 - W1.0（`value::layout`：TAG_OFFSET=0/PAYLOAD_OFFSET=8/VALUE_SIZE=24/TAG_* 0..9）是**过渡期固定布局**；若 W1.1 选 16 字节 tag+payload，TAG_OFFSET/PAYLOAD_OFFSET 不变、VALUE_SIZE 变 16；若选 NaN-boxing，`value::layout` 整体替换为 NaN-box 编码常量（`TAG_OFFSET` 等不再适用，需保留 W2.1-lite 的 Number 内联路径所用的 `payload_offset`/`tag_byte` 概念）。
 - W2.1-lite（design.md D2a）在 24 字节布局上内联 Number 槽位读写（tag+f64 位拷贝）；W1.1 换 64 位表示后该内联路径需要随之改编码（Number 内联在两种方案下都成立：NaN-boxing f64 直接是 Value 本身；16 字节 tag+payload 时 Number 仍是 tag+8 字节 payload）。
+
+
+---
+
+## 7. W1.1 未决点1 取证：栈根枚举（2026-12-27，只读）
+
+### 7.1 问题（design.md D1 遗漏）
+
+trial-deletion 当前把「任何持有 `Value`（含 `Rc`）的 Rust 局部变量」视为隐式根：`external = strong_count - internal`（`gc.rs:929-1031` `collect()` Phase 3-5）天然保活一切栈上 Rc。D1 改句柄后该性质**消失**——句柄是按位拷贝，不维持 strong_count；GC 不再读 Rc 引用计数，只能依赖显式根枚举。
+
+裁决前置：迁句柄模型后，GC 触发时栈上仍活的 `Value` 局部变量是否都能被枚举到？若不能，必须补 RootedScope / 栈映射 / 保守扫描之一。
+
+### 7.2 GC 触发点（全仓实证）
+
+| 位置 | 触发 | 备注 |
+|---|---|---|
+| `vm.rs:1884-1895` `maybe_collect_garbage` | `young_collection_due()` 为真时 `gc_collect_minor_with_roots(&*self)` | 实际触发器 |
+| `vm.rs:4792` `ClassConstructor` 分派 | 调 `self.maybe_collect_garbage()` | **分派前**已 `self.read()` 取 proto/parent?（见 7.3） |
+| `vm.rs:4863` `MakeMethod` 分派 | 调 `self.maybe_collect_garbage()` | 同上，读后构造 |
+| `vm.rs:5130` `NewObject` 分派 | 调 `self.maybe_collect_garbage()` | 无前置栈 `Value` 局部 |
+| `vm.rs:5137` `NewArray` 分派 | 调 `self.maybe_collect_garbage()` | 无前置栈 `Value` 局部 |
+| `vm.rs:5401` `GeneratorCreate` 分派 | 调 `self.maybe_collect_garbage()` | 无前置栈 `Value` 局部 |
+| `vm.rs:7469` `make_function_value` | 调 `self.maybe_collect_garbage()` | 无前置栈 `Value` 局部 |
+| `jit/helpers.rs:1843` `jit_helper_new_object` | `vm.maybe_collect_garbage()` | helper 自身不持 `Value` 栈局部；vm 帧寄存器已是根 |
+| `jit/helpers.rs:1869` `jit_helper_new_array` | `vm.maybe_collect_garbage()` | 同上 |
+| `builtins.rs:1515` `$262.gc()` | `vm.collect_garbage()`（major） | 显式入口 |
+| `gc.rs` 内 18 处 `gc_collect*`/`gc_collect_minor` | 仅测试/定义/文档 | 非运行时入口 |
+
+**结论**：运行时 GC 触发仅 9 处（`vm.rs` 6 处 `maybe_collect_garbage` + `jit/helpers.rs` 2 处 `maybe_collect_garbage` + `builtins.rs:$262.gc` 1 处 `collect_garbage`）。没有「任意分配路径自动 GC」——GC 只在上述显式点发生。
+
+### 7.3 GC 点与栈 `Value` 局部的交叉
+
+`execute_instruction`（`vm.rs:4456-5708`）逐条分派，指令体内典型模式：
+- `let callee = self.read(function)?;` / `let receiver = self.read(this)?;` / `let value = self.read(src)?;` — `read()` 返回 `Value`（Clone）。共 **67 处** `read`/`to_*` 产出 `Value` 局部（`vm.rs:4456-5708` 粗扫）。
+- 其中 **33 处** 的 `Value` 局部在同一指令体内跨越了一个**可重入**调用（`call_sync` / `call_function` / `run_to` / `construct` / `super_call` / `invoke` / `to_primitive` / `ordinary_get_with_receiver` / `get_property_trap_aware` / `set_property_trap_aware` / `invoke_iterator_return` / `to_property_key` / `get_property` / `set_property_checked`）。实测列表（行号=read 定义行 → 重入调用行）：
+  - `4518 callee` → `4534 call_function`；`4542 callee` / `4543 receiver` → `4545 call_function`
+  - `4556 source_value` → `4557 get_property_trap_aware`（GetIterator）
+  - `4589 iterator_value` → `4591 get_property_trap_aware`（IteratorNext）… 共 33 条（见取证脚本输出）
+
+这些重入调用**本身不直接触发 `maybe_collect_garbage`**，但它们可能执行用户代码（getter / Proxy trap / iterator.next / valueOf / toString / 函数体），而用户代码的执行路径会走到 `NewObject` / `NewArray` / `GeneratorCreate` / `ClassConstructor` / `MakeMethod` / `make_function_value` / `jit_helper_new_*` → `maybe_collect_garbage()`（`vm.rs:1886 gc_collect_minor_with_roots(&*self)`）。
+
+**危险样例（句柄模型下会变成 UAF/悬空句柄）**：
+1. `GetProp`（`vm.rs:5146-5154`）：`let value = self.read(object)?;` 把对象 `Value` 放栈上；随后 `get_property_trap_aware`（`vm.rs:2488+`）可能走 `ordinary_get_with_receiver`（`vm.rs:2387+`）→ 命中 accessor getter → `self.call_sync(&getter, receiver.clone(), Vec::new())`（`vm.rs:2405/2422/2440`）→ 进入用户 getter → 用户 getter 执行 `NewObject` 分派 → `maybe_collect_garbage()`。此刻 `value`（栈局部 `Value`）**不在任何帧寄存器/槽/根集中**（寄存器里是源槽 `object`，但源槽仍存在于 frame.registers ——注意：`read()` 是 `clone()` 副本；源槽保活源对象，副本在栈上）。若句柄无隐式强计数，栈副本是裸句柄，不会阻止 GC 回收源对象——**但源对象仍在 frame.registers[object] 中，所以此例实际安全**（副本冗余）。
+2. `Binary {dst, lhs, rhs}`（`vm.rs:4481-4486`）：`let left = self.read(lhs)?; let right = self.read(rhs)?; let value = self.binary(op, left, right)?;`。`binary()`（`vm.rs:7521-7559`）在 `Add`/比较路径会调用 `to_primitive`（`vm.rs:3287+`）/`numeric_pair` → 可能调用用户 `valueOf`/`toString`（重入）；此时 `left`/`right` 是栈局部 `Value` 副本，源槽 `lhs`/`rhs` 仍在 frame.registers 中——**同样“副本在栈、源在帧寄存器”**。
+3. `Call`/`CallMethod`（`vm.rs:4513-4546`）：`callee`/`receiver` 读出后跨越 `call_function`（最终 `run_to`/native 调用）。callee/receiver 源槽仍在寄存器里。
+4. 迭代器指令 `GetIterator`/`IteratorNext`/`IteratorClose`（`vm.rs:4556+`）：`iterator_value`/`source_value` 栈局部跨越 `get_property_trap_aware` / `invoke_iterator_return` / `call_sync`。源槽仍在寄存器。
+
+### 7.4 关键不变量（现状，可利用）
+
+- **帧寄存器数组是唯一权威存储**：所有 VM 执行态值都在 `Frame.registers: Vec<Value>`（`vm.rs:454`）、`Frame.cells/upvalues/this_cell/arguments/self_value/this_value/constructing`（`vm.rs:450-502`）中；`enumerate_roots`（`vm.rs:7649-7805`）已完整枚举这些字段 + 全局对象 + 生成器/异步挂起帧 + `active_frames`（`vm.rs:7796-7802`）。
+- **`read()` 返回 clone 副本**（`vm.rs:6014` 附近）：栈局部几乎总是“寄存器里某槽的副本”。只要源槽在 GC 窗口内不被覆盖，源槽即可保活；副本本身不需要成为根。
+- **GC 触发点不持未登记的临时堆对象**：`NewObject`/`NewArray`/`make_function_value` 先 GC、再分配并立即 `register_object`/写回寄存器（`vm.rs:5130-5145`、`7469-7510`）。`jit_helper_new_object/new_array`（`helpers.rs:1834-1879`）同序：GC → 分配 → register → `slot_write`。
+- **重入调用边界**：重入（用户 getter/Proxy trap/iterator.next/valueOf/toString/函数调用）会把控制权交回 `run_to`（`vm.rs:4331`）/`call_sync`（`vm.rs:3680`），从而可能走到上述 GC 触发点；但此时**被调方看到的实参/receiver 已经写入被调方 Frame 的 registers/arguments/this_cell**（`push_user_frame` / fast-call 入口写满），调用方栈上的副本只是“多余副本”。
+
+### 7.5 风险分级与裁决建议
+
+**风险 A（低，现有形态可覆盖）——“源槽仍在寄存器”的副本**：7.3 中 33 处 read-then-reentrant 模式 + Binary 的 `left/right` 副本。迁句柄后，源槽在 frame.registers 里被 `enumerate_roots` 枚举即可保活；栈副本不必单独成根。**前提**：在 GC 窗口内不覆盖源槽（当前成立：GC 只在 NewObject/NewArray/GeneratorCreate/ClassConstructor/MakeMethod/make_function_value/jit_helper_new_* 入口触发，这些点不回写调用方任意寄存器，只写自己的 dst）。
+
+**风险 B（中，需显式约束）——“跨 GC 窗口存活但源槽可能被覆写”的中间值**：
+- `execute_instruction` 内先读多个操作数、再在重入调用后写回 `dst` 的指令：若 `dst` 与源槽别名，写回发生在 GC 之后（安全）；若未来出现“先分配触发 GC、再使用栈上旧 Value” 的新指令序列，则危险。`vm.rs` 的 6 个 `maybe_collect_garbage` 调用点都在**分配前、读操作数前**（或该指令不读堆 Value 操作数），满足“GC 前无未登记临时值”；`jit/helpers.rs` 的 2 处同理。
+- JIT helpers：`jit_helper_new_object`/`new_array` 在 GC 后才构造对象并 `slot_write`，无悬空临时；其它 helper 不触发 GC（`maybe_collect_garbage` 仅这 2 处，`helpers.rs:1843/1869`）。
+
+**风险 C（高，句柄模型必须解决）——Rust 局部 `Value` 不再是隐式根**：这是 D1 的根本语义变化。
+- 现状下 `gc.rs:928-1035` 的 Phase 5 “strong > internal 即 root”会把任何栈上 Rc 持有者当根（包括 VM 代码里临时 `Value` 局部）；句柄化后 strong_count 不存在，**只有 `enumerate_roots` 枚举到的句柄才是根**。
+- 对 VM：若坚持“所有活 Value 必在 Frame.registers/cells/upvalues/arguments/this/self/constructing 或 Vm 根字段中”，则现有 `enumerate_roots` 已足够（**推荐约束**）。
+- 对 JIT native 代码：`active_frames` 已被枚举（`vm.rs:7796-7802`）；native 栈上的 `Value`（若将来引入）必须登记到 `JitRootSet` 或写入 active_frame slot。
+
+### 7.6 建议裁决（可执行）
+
+**方案 R1（推荐，最小改动，契合现有设计）：“寄存器/帧槽即根”不变量 + GC 点前置约束**
+- 规则：任何可能触发 GC 的路径（`maybe_collect_garbage`/分配）之前，不得持有“唯一引用仅在 Rust 栈局部、未登记到 Frame/Vm 根”的堆句柄。当前 9 个 GC 点已满足；把该规则写成代码注释/审计断言。
+- GC 触发点保持集中（仅 NewObject/NewArray/GeneratorCreate/ClassConstructor/MakeMethod/make_function_value + jit_helper_new_object/new_array + $262.gc）。
+- 不引入 RootedScope API；不做保守栈扫描；不改 `enumerate_roots` 覆盖面（它已覆盖帧全部字段 + active_frames + promise roots）。
+- 对 `binary()`/`to_primitive()` 等重入但不触发 GC 的纯计算路径：无需额外根，因它们不 GC。
+
+**方案 R2（备选，防御性）**：引入轻量 `RootedVec<Value>`/handle-scope（仅在 native/JIT helper 需要跨 GC 持临时值时使用）；VM 解释器路径继续遵守 R1。
+
+**方案 R3（不推荐）**：保守栈扫描——与 Rust/Cranelift 栈帧不可移植，且会破坏“精确 GC”方向；与 W1.1“帧根整体登记”目标冲突。
+
+**推荐**：采纳 **R1**，并在 W1.1-a 首片把 `gc.rs` 注释 §2 “Implicit — external strong references” 重写为“Implicit root 消失；所有 live Value 必须在 Vm/Frame/JitRootSet 显式根集中”；同时在 `maybe_collect_garbage` 契约注释中固化“GC 点前无未登记临时堆句柄”。
+
+### 7.7 未决点1 结论
+
+- 栈 `Value` 局部与 GC 窗口交叉的实际形态 = “寄存器副本在栈，源槽在 frame.registers”；源槽已被 `enumerate_roots` 覆盖。
+- 运行时 GC 触发点仅 9 处，全部在分配前且不跨越未登记临时堆值。
+- 句柄模型下隐式根消失是**真实语义变化**，但在 R1 约束下可不引入 RootedScope：**以“寄存器/帧槽即根”不变量替代 Rc 强计数隐式根**。
+- 需在 W1.1-a 落代码前把 R1 写入 `gc.rs`/`vm.rs` 契约注释（本次仅文档记录，不改代码）。
+
+---
+
+## 8. W1.1 未决点3 取证：JsSymbol 16B 内联 payload 在 NaN-box 下的存放
+
+### 8.1 现状
+
+`JsSymbol`（`value.rs:499-624`）：
+```rust
+pub struct JsSymbol { id: u64, description: Option<JsString> } // 16 bytes payload
+```
+- identity 仅由 `id: u64` 决定（`PartialEq`/`Hash`/`Eq` 只看 id，`value.rs:603-615`）。
+- `description` 是 `Option<JsString>`（`JsString` = `Rc<StrCell>`，8B）。
+- 构造：`new(description)` 分配全局单调 id（`value.rs:510-517`）；13 个 well-known 固定 id 1..=13（`value.rs:535-598`）。
+- 使用面：`Value::Symbol(JsSymbol)` 构造/匹配分布在 value.rs(9) / object.rs(2) / builtins.rs(44) / vm.rs(11)；`PropertyKey::Symbol` 74 处（builtins 37 / vm 22 / object 8 / intl 6 / value 1）；`description()` 5 处（builtins）。
+
+### 8.2 NaN-box 冲突
+
+- Candidate A NaN-box 的 48-bit payload 只能容纳 `(index:u32, generation:u16/32 截断)` 这类句柄，**装不下 16 字节 `JsSymbol`**（id:u64 + Option<JsString>）。
+- Candidate B3（16B repr(C,u8) enum，payload 16B）可内联 JsSymbol（与当前 24B 布局同理，payload 区本就 16B）。
+
+### 8.3 具体处置建议
+
+**S1（推荐，与 NaN-box 配套）**：`JsSymbol` 入符号表（arena/side-table），`Value` 只存句柄。
+- `Value::Symbol` 载荷改为 `GcHandle`（或专用 `SymbolId(u32)` + generation），符号表持有 `{ id: u64, description: Option<StringHandle/GcHandle> }`。
+- `identity()` 比较退化为句柄相等（同一 symbol 对象同一 handle）或读表比较 id；因 symbol identity 本就由分配点唯一确定，句柄身份与 id 身份等价。
+- `description()`/`to_string` 读表。
+- well-known symbols（13 个）在 realm 初始化时固定分配到稳定 slot（generation 0，index 固定），句柄可常量化。
+- 代价：symbol 属性访问（`PropertyKey::Symbol` 74 处）多一次表解引用；symbol 创建/比较仍 O(1)。
+
+**S2（仅 B3 路线）**：保持 `JsSymbol` 16B 内联于 16B payload（B3 payload 本来就是 16B）。无表、无额外间接；但这绑定 B3，不适用于 NaN-box。
+
+**S3（不推荐）**：NaN-box 扩展为 16B “boxed value” 特例——破坏 A 的 8B 统一表示与 CLIF i64 直传优势。
+
+**建议**：若 §2.4 微基准选 A（NaN-box），同步采纳 S1；若选 B3，采纳 S2。两者都不阻塞 W1.1-a（可在 value/gc 片内先把 Symbol 当普通句柄变体处理）。
